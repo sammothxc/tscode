@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""tscode-server: the PC half of tscode. Holds the files and does the thinking;
+the ELKS machine draws and edits. See PROTOCOL.md."""
+import argparse
+import asyncio
+import functools
+import hmac
+import os
+import secrets
+import shutil
+import signal
+import socket
+import struct
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import highlight  # noqa: E402
+
+print = functools.partial(print, flush=True)
+VERSION = 1
+LMAX = 250              # longest line the client can edit
+NEAR = 250              # lines this far from the last request are forgotten
+MAX_LINES = 32000
+
+
+class Doc:
+    """One open file. Lines are bytes, so whatever encoding it has survives."""
+
+    def __init__(self, path):
+        self.path = path
+        self.load()
+
+    def load(self):
+        try:
+            with open(self.path, "rb") as f:
+                data = f.read()
+            self.stamp = self.disk_stamp()
+        except FileNotFoundError:
+            data, self.stamp = b"", None
+        if b"\0" in data:
+            raise ValueError("That is a binary file")
+        crlf = data.count(b"\r\n")
+        self.eol = b"\r\n" if crlf and crlf == data.count(b"\n") else b"\n"
+        self.lines = data.split(self.eol)
+        if len(self.lines) > MAX_LINES:
+            raise ValueError("That file has too many lines")
+        self.dirty = False
+        self.lang = highlight.language(self.path, self.lines[0][:80].decode("latin-1"))
+        self.tabs = sum(l[:1] == b"\t" for l in self.lines) > sum(l[:2] == b"  " for l in self.lines)
+
+    def disk_stamp(self):
+        st = os.stat(self.path)
+        return st.st_mtime_ns, st.st_size
+
+    def changed_on_disk(self):
+        try:
+            return self.disk_stamp() != self.stamp
+        except FileNotFoundError:
+            return False
+
+    def keep(self):
+        """the server is stopping: put unsaved work beside the file, not over it"""
+        n, path = 1, self.path + ".unsaved"
+        while os.path.exists(path):
+            n, path = n + 1, f"{self.path}.unsaved{n}"
+        with open(path, "xb") as f:
+            f.write(self.eol.join(self.lines))
+        print("Unsaved work kept in", path)
+
+    def save(self):
+        tmp = f"{self.path}.tscode-{os.getpid()}"
+        try:
+            with open(tmp, "xb") as f:
+                f.write(self.eol.join(self.lines))
+                f.flush()
+                os.fsync(f.fileno())
+            if os.path.exists(self.path):
+                shutil.copymode(self.path, tmp)
+            os.replace(tmp, self.path)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        self.stamp, self.dirty = self.disk_stamp(), False
+
+    def colors(self):
+        state, out = "", []
+        for l in self.lines:
+            runs, state = highlight.color(self.lang, state, l[:LMAX].decode("latin-1"))
+            out.append(runs)
+        return out
+
+
+class Session:
+    def __init__(self, server, reader, writer):
+        self.server, self.r, self.w = server, reader, writer
+        self.seq = 0
+        self.doc = None
+        self.have = []          # colors the client has for each line; None if not loaded
+        self.warned = False
+
+    def send(self, kind, payload=b""):
+        body = kind.encode() + struct.pack("<H", self.seq & 0xFFFF) + payload
+        self.w.write(struct.pack("<H", len(body)) + body)
+
+    def message(self, text):
+        self.send("m", bytes([self.doc.dirty]) + text.encode("ascii", "replace")[:76])
+
+    def open(self, path):
+        doc = self.server.open(path)
+        self.doc, self.have = doc, [None] * len(doc.lines)
+        name = os.path.relpath(doc.path, self.server.root).encode("ascii", "replace")
+        self.send("o", struct.pack("<HBB", len(doc.lines), doc.dirty, doc.tabs) + name[-60:])
+        if doc.dirty:
+            self.message("Restored your unsaved changes")
+        elif doc.stamp is None:
+            self.message("New file")
+
+    def op(self, kind, a):
+        doc, lines, have = self.doc, self.doc.lines, self.have
+        self.seq += 1
+        if kind == "S":
+            if doc.changed_on_disk() and not self.warned:
+                self.warned = True
+                self.message("The file changed on the PC. Save again to overwrite it")
+                return
+            self.warned = False
+            try:
+                doc.save()
+                self.message("Saved")
+            except OSError as e:
+                self.message(f"Not saved: {e.strerror}")
+            return
+        line = a[0] | a[1] << 8
+        if line >= len(lines):
+            raise ValueError("line out of range")
+        if kind == "G":
+            runs = doc.colors()
+            for i in range(len(have)):
+                if abs(i - line) > NEAR:
+                    have[i] = None
+            for i in range(line, min(line + a[2], len(lines))):
+                text = lines[i][:LMAX]
+                have[i] = runs[i]
+                self.send("t", struct.pack("<HBB", i, len(lines[i]) > LMAX, len(text)) + text + runs[i])
+            return
+        if kind == "R":
+            col, dele = a[2], a[3]
+            if col + dele > len(lines[line]):
+                raise ValueError("column out of range")
+            lines[line] = lines[line][:col] + a[4:] + lines[line][col + dele:]
+            have[line] = b"?"
+        elif kind == "N":
+            lines[line:line + 1] = [lines[line][:a[2]], lines[line][a[2]:]]
+            have[line:line + 1] = [b"?", b"?"]
+        elif kind == "J":
+            lines[line:line + 2] = [lines[line] + lines[line + 1]]
+            have[line:line + 2] = [b"?"]
+        else:
+            raise ValueError("unknown operation")
+        doc.dirty = True
+
+    def refresh(self):
+        """send colors that differ from what the client has"""
+        for i, runs in enumerate(self.doc.colors()):
+            if self.have[i] is not None and self.have[i] != runs:
+                self.send("c", struct.pack("<H", i) + runs)
+                self.have[i] = runs
+
+    async def frame(self):
+        n = (await self.r.readexactly(1))[0]
+        if n < 2:
+            raise ValueError("bad frame")
+        body = await self.r.readexactly(n - 1)
+        return chr(body[0]), body[1:]
+
+    async def run(self):
+        kind, a = await asyncio.wait_for(self.frame(), 20)
+        if kind != "H" or a[0] != VERSION:
+            return self.send("x", b"This tscode does not match the server's version")
+        code, path = a[1:].split(b"\0", 1)
+        if not await self.server.check(code):
+            return self.send("x", b"Wrong code")
+        self.server.take(self)
+        try:
+            self.open(path.decode("latin-1"))
+        except (OSError, ValueError) as e:
+            return self.send("x", str(getattr(e, "strerror", None) or e).encode("ascii", "replace")[:76])
+        while True:
+            self.op(*await self.frame())
+            while len(self.r._buffer) > 0:              # the rest of the batch
+                self.op(*await self.frame())
+            self.refresh()
+            self.send("a")
+            await self.w.drain()
+
+
+class Server:
+    def __init__(self, root, code):
+        self.root, self.code = os.path.realpath(root), code.encode()
+        self.docs = {}          # kept between connections, so nothing typed is lost
+        self.current = None
+        self.failures = 0
+
+    async def check(self, code):
+        if self.failures >= 10:
+            print("Too many wrong codes. Restart tscode-server to get a new one.")
+            return False
+        if hmac.compare_digest(code, self.code):
+            self.failures = 0
+            return True
+        self.failures += 1
+        await asyncio.sleep(1)
+        return False
+
+    def take(self, session):
+        if self.current:
+            self.current.w.close()                      # the newest connection wins
+        self.current = session
+
+    def open(self, path):
+        full = os.path.realpath(os.path.join(self.root, path))
+        if os.path.commonpath([full, self.root]) != self.root:
+            raise ValueError("That is outside the project folder")
+        if os.path.isdir(full):
+            raise ValueError("That is a folder")
+        if not os.path.isdir(os.path.dirname(full)):
+            raise ValueError("No such folder")
+        doc = self.docs.get(full)
+        if doc and not doc.dirty and doc.changed_on_disk():
+            doc.load()
+        if not doc:
+            doc = self.docs[full] = Doc(full)
+        return doc
+
+    async def client(self, reader, writer):
+        s = Session(self, reader, writer)
+        who = writer.get_extra_info("peername")[0]
+        writer.get_extra_info("socket").setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        print(time.strftime("%H:%M:%S"), who, "connected")
+        try:
+            await s.run()
+            await writer.drain()
+        except (asyncio.IncompleteReadError, asyncio.TimeoutError, ConnectionError):
+            pass
+        except (ValueError, IndexError) as e:
+            print("Protocol error:", e)
+            s.send("x", b"Protocol error")
+        finally:
+            if self.current is s:
+                self.current = None
+            writer.close()
+            print(time.strftime("%H:%M:%S"), who, "disconnected")
+
+
+async def main():
+    ap = argparse.ArgumentParser(description="PC side of tscode, the ELKS code editor")
+    ap.add_argument("folder", nargs="?", default=".", help="project folder (default: this one)")
+    ap.add_argument("-p", "--port", type=int, default=8088)
+    ap.add_argument("-b", "--bind", default="0.0.0.0", help="address to listen on")
+    ap.add_argument("-c", "--code", help="pairing code (default: a new random one)")
+    o = ap.parse_args()
+    if not os.path.isdir(o.folder):
+        ap.error(f"{o.folder} is not a folder")
+    code = o.code or f"{secrets.randbelow(10**6):06d}"
+    server = Server(o.folder, code)
+    srv = await asyncio.start_server(server.client, o.bind, o.port)
+    print(f"tscode-server: {server.root} on port {o.port}\nPairing code: {code}")
+    stop = asyncio.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        asyncio.get_running_loop().add_signal_handler(sig, stop.set)
+    await stop.wait()
+    srv.close()
+    for doc in server.docs.values():
+        if doc.dirty:
+            doc.keep()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
