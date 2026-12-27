@@ -22,6 +22,32 @@ VERSION = 1
 LMAX = 250              # longest line the client can edit
 NEAR = 250              # lines this far from the last request are forgotten
 MAX_LINES = 32000
+GIT_EVERY = 5           # seconds between looks at the branch
+
+
+async def git_branch(folder):
+    """-> "main", "main*" with uncommitted changes, or "" without git"""
+    try:
+        p = await asyncio.create_subprocess_exec(
+            "git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", folder,
+            "status", "--porcelain=v2", "--branch",
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    except OSError:
+        return ""
+    try:
+        out = (await p.communicate())[0].decode("utf-8", "replace").splitlines()
+    finally:
+        if p.returncode is None:
+            p.kill()
+    if p.returncode:
+        return ""
+    info = dict(l[2:].split(" ", 1) for l in out if l.startswith("# ") and " " in l[2:])
+    head = info.get("branch.head", "")
+    if head == "(detached)":
+        head = info.get("branch.oid", "")[:7]
+    if len(head) > 20:
+        head = head[:18] + ".."
+    return head + "*" * any(not l.startswith("#") for l in out)
 
 
 class Doc:
@@ -98,6 +124,7 @@ class Session:
         self.doc = None
         self.have = []          # colors the client has for each line; None if not loaded
         self.warned = False
+        self.saved = asyncio.Event()
 
     def send(self, kind, payload=b""):
         body = kind.encode() + struct.pack("<H", self.seq & 0xFFFF) + payload
@@ -127,6 +154,7 @@ class Session:
             self.warned = False
             try:
                 doc.save()
+                self.saved.set()
                 self.message("Saved")
             except OSError as e:
                 self.message(f"Not saved: {e.strerror}")
@@ -167,6 +195,24 @@ class Session:
                 self.send("c", struct.pack("<H", i) + runs)
                 self.have[i] = runs
 
+    async def watch(self):
+        """keep the branch and language in the client's status bar right"""
+        lang = highlight.title(self.doc.path, self.doc.lang)
+        branch, shown = "", None
+        while True:
+            if branch != shown:
+                self.send("i", branch.encode("ascii", "replace") + b"\0" + lang.encode())
+                shown = branch
+                if not branch:                          # git may be slow the first time
+                    branch = await git_branch(self.server.root)
+                    continue
+            try:
+                await asyncio.wait_for(self.saved.wait(), GIT_EVERY)
+            except asyncio.TimeoutError:
+                pass
+            self.saved.clear()
+            branch = await git_branch(self.server.root)
+
     async def frame(self):
         n = (await self.r.readexactly(1))[0]
         if n < 2:
@@ -186,6 +232,13 @@ class Session:
             self.open(path.decode("latin-1"))
         except (OSError, ValueError) as e:
             return self.send("x", str(getattr(e, "strerror", None) or e).encode("ascii", "replace")[:76])
+        watch = asyncio.create_task(self.watch())
+        try:
+            await self.edit()
+        finally:
+            watch.cancel()
+
+    async def edit(self):
         while True:
             self.op(*await self.frame())
             while len(self.r._buffer) > 0:              # the rest of the batch

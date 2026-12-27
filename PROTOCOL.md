@@ -26,6 +26,7 @@ One TCP connection on port 8088. Numbers are little-endian. Lines and columns co
 | `t` | line(2) cut(1) n(1) text(n) colors | a line |
 | `c` | line(2) colors | new colors for a line |
 | `m` | unsaved(1) text | show this in the status bar |
+| `i` | branch 0 language | for the status bar: sent on opening and when the branch changes. The branch ends in `*` with uncommitted changes and is empty without git |
 | `a` | | nothing but seq |
 
 colors are one byte per run; class in the top 3 bits, length minus 1 in the rest. Whatever the runs do not cover is plain text. The classes are text, keyword, string, comment, number, preprocessor, function, type.

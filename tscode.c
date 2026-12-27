@@ -57,6 +57,7 @@ static unsigned __far *video;
 static struct termios saved_tty;
 static int sock = -1, online;
 static char name[64], status[80];
+static char branch[24], lang[12];       /* for the status bar, from the PC */
 static int dirty, tabs, opened, help;
 
 static unsigned cy, cx, want;   /* cursor line, column, column to return to */
@@ -164,16 +165,20 @@ static void draw_line(int row)
     while (x++ < end) *v++ = blank;
 }
 
+/* branch, message, position, language; a long message pushes out the names */
 static void draw_status(void)
 {
-    char pos[24];
-    int a = th[S_STATUS];
-    strcpy(pos, "Ln       Col     ");
-    number(pos + 3, cy + 1, 5);
-    number(pos + 12, cx + 1, 4);
-    put_text(ROWS - 1, 0, online ? " " : " OFFLINE ", online ? 1 : 9, a);
-    put_text(ROWS - 1, online ? 1 : 9, status, 58 - (online ? 1 : 9), a);
-    put_text(ROWS - 1, 58, pos, COLS - 58, a);
+    char right[48];
+    int a = th[S_STATUS], x = online ? 1 : 9, n, b = strlen(branch), m = strlen(status);
+    n = sprintf(right, "  Ln %u, Col %u ", cy + 1, cx + 1);
+    if (x + m + n + 2 + (int)strlen(lang) <= COLS) n += sprintf(right + n, "  %s ", lang);
+    put_text(ROWS - 1, 0, online ? "" : " OFFLINE ", COLS, a);
+    if (b && x + b + 2 + m + n <= COLS) {
+        put_text(ROWS - 1, x, branch, b, a);
+        x += b + 2;
+    }
+    put_text(ROWS - 1, x, status, COLS - n - x, a);
+    put_text(ROWS - 1, COLS - n, right, n, a);
 }
 
 static void draw_bar(void)
@@ -459,6 +464,7 @@ static int keys(void)
 
 static void message(int type, uint16_t seq, unsigned char *p, unsigned len)
 {
+    unsigned n;
     switch (type) {
     case 'o':
         core_open(p[0] | p[1] << 8);
@@ -482,6 +488,14 @@ static void message(int type, uint16_t seq, unsigned char *p, unsigned len)
         p[len] = 0;
         say((char *)p + 1);
         if (!p[0] && !oqlen && dirty) { dirty = 0; stale[0] = 1; }
+        break;
+    case 'i':
+        core_msg(type, seq, p, len);
+        p[len] = 0;
+        strncpy(branch, (char *)p, sizeof(branch) - 1);
+        n = strlen((char *)p) + 1;
+        strncpy(lang, n < len ? (char *)p + n : "", sizeof(lang) - 1);
+        stale[ROWS - 1] = 1;
         break;
     default:
         core_msg(type, seq, p, len);

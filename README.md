@@ -19,7 +19,6 @@ This is an early version. It opens, edits, colors and saves one file at a time. 
     - File list
     - Source control
 - Dropdown terminal
-- Maybe a neat status bar of some kind
 
 ## Installing
 
@@ -50,6 +49,8 @@ and type the pairing code the PC printed. `tscode -m` starts with shades instead
 | Ctrl-T | Next theme (color, shades, mono) |
 | Ctrl-Q | Quit |
 
+The bottom line shows the project's git branch (`*`: uncommitted changes), messages, the cursor position and the language.
+
 Unsaved edits stay in the server so you can quit, reboot, or lose the connection and carry on. If the server is stopped it puts them beside the file, as `<file>.unsaved`. If the file changed on the PC meanwhile, saving warns first.
 
 ## Security
@@ -66,7 +67,7 @@ The code keeps other people on your network out but nothing is encrypted, the co
 
     make            # needs ia16-elf-gcc with the ELKS libc
     make test       # server rules, then random editing sessions
-    ./run.sh        # try it in QEMU; needs TOPDIR, see the script
+    ./run-demo.sh   # try it in QEMU; needs TOPDIR, see the script
 
 [PROTOCOL.md](PROTOCOL.md) explains how the two halves stay in sync.
 

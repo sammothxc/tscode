@@ -48,6 +48,19 @@ def language(name, first=""):
     return EXT.get(base.rsplit(".", 1)[-1].lower()) if "." in base else None
 
 
+NAMES = {"cpp": "C++", "cc": "C++", "hpp": "C++", "js": "JavaScript", "java": "Java", "go": "Go",
+         "s": "Assembly", "mk": "Makefile", "cfg": "Config", "pkg": "Config", "config": "Config"}
+
+
+def title(name, lang):
+    """what to call the language on screen; several share one set of coloring rules"""
+    base = name.rsplit("/", 1)[-1]
+    if base.startswith("Makefile"):
+        return "Makefile"
+    named = NAMES.get(base.rsplit(".", 1)[-1].lower()) if "." in base else None
+    return named or {"c": "C", "python": "Python", "shell": "Shell"}.get(lang, "Text")
+
+
 @lru_cache(maxsize=60000)
 def color(lang, state, text):
     """-> (runs, state for the next line); each run is a byte: class << 5 | length - 1"""
