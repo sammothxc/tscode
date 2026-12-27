@@ -1,0 +1,76 @@
+# tscode - Text Studio Code
+
+A code editor for [ELKS](https://github.com/ghaerr/elks) acting as a companion to a modern PC doing the heavy lifting.
+
+`tscode` runs on the 8088. It draws the screen and applies every edit itself, at once. `tscode-server` runs on the PC, holds the files and works out the syntax colors, which arrive a moment later. That way, typing doesn't wait on the network.
+
+This is an early version. It opens, edits, colors and saves one file at a time. Building and running with F5, a file list, a source control panel for PC-side projects and a terminal are planned.
+
+## Roadmap
+
+- Randomize pairing code
+- A real menu bar
+- Selection, copy, paste
+- Search
+- Undo, redo
+- Local file editing (`-l` <file>)
+- Multi-file access
+- File Tabs
+- Compile-on-PC then run-on-local functionality
+- Toggleable panels
+    - File list
+    - Source control
+- Dropdown terminal
+- Maybe a neat status bar of some kind
+
+## Installing
+
+Download or copy `tscode-server` to the project folder on the PC.
+
+On the ELKS machine, with networking started:
+
+    ept install tscode
+
+
+## Use
+
+On the PC (Python 3, nothing to install), in the project folder:
+
+    /path/to/tscode-server
+
+On the ELKS machine, with networking started:
+
+    tscode <pc> src/main.c
+
+and type the pairing code the PC printed. `tscode -m` starts with shades instead of colors, for one-color screens; on an MDA screen it picks its mono theme itself.
+
+| Key | |
+|---|---|
+| F1 | Help |
+| Ctrl-S | Save on the PC |
+| Ctrl-T | Next theme (color, shades, mono) |
+| Ctrl-Q | Quit |
+
+Unsaved edits stay in the server so you can quit, reboot, or lose the connection and carry on. If the server is stopped it puts them beside the file, as `<file>.unsaved`. If the file changed on the PC meanwhile, saving warns first.
+
+## Security
+
+The code keeps other people on your network out but nothing is encrypted, the code included. Only files inside the project folder can be opened. After ten wrong codes in a row the server refuses everyone until it is restarted.
+
+## Limits
+
+- 80x25 text screens, on the machine's own console (tty1 to tty3)
+- lines over 250 characters are shown cut short and cannot be edited
+- 32000 lines max
+
+## Build
+
+    make            # needs ia16-elf-gcc with the ELKS libc
+    make test       # server rules, then random editing sessions
+    ./run.sh        # try it in QEMU; needs TOPDIR, see the script
+
+[PROTOCOL.md](PROTOCOL.md) explains how the two halves stay in sync.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
