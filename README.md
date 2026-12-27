@@ -19,6 +19,7 @@ This is an early version. It opens, edits, colors and saves one file at a time. 
     - File list
     - Source control
 - Dropdown terminal
+- Custom themes
 
 ## Installing
 
