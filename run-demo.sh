@@ -10,14 +10,14 @@ mkdir -p build/demo
 [ -f build/demo/hello.c ] || cp demo/hello.c build/demo/
 cp "${IMAGE:-$TOPDIR/image/hd32-minix.img}" build/tscode.img
 mfs build/tscode.img cp tscode /bin/tscode
-./tscode-server -b 127.0.0.1 -c 123456 build/demo &
+./tscode-server -b 127.0.0.1 build/demo &
 server=$!
 trap 'kill $server; wait $server' EXIT
 cat <<'T'
 
 In the QEMU window, log in as root, then type:
     net start ne0
-    tscode 10.0.2.2 hello.c 123456
+    tscode 10.0.2.2 hello.c <pairing_code>
 Files are in build/demo. Closing the window ends everything.
 
 T

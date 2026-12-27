@@ -27,7 +27,7 @@
 #define PORT     8088
 #define COLS     80
 #define ROWS     25
-#define TOP      2              /* first text row */
+#define TOP      1              /* first text row */
 #define TEXTROWS (ROWS - TOP - 1)
 #define GUTTER   6
 #define TEXTCOLS (COLS - GUTTER)
@@ -36,13 +36,15 @@
 #define MK_FP(s, o) ((void __far *)((unsigned long)(s) << 16 | (unsigned)(o)))
 #define BIOS(o)     (*(volatile unsigned char __far *)MK_FP(0x40, o))
 
-enum { K_UP = 256, K_DOWN, K_LEFT, K_RIGHT, K_HOME, K_END, K_PGUP, K_PGDN, K_INS, K_F1 };
+enum { K_UP = 256, K_DOWN, K_LEFT, K_RIGHT, K_HOME, K_END, K_PGUP, K_PGDN, K_INS, K_F1, K_F10 };
 #define CTRL(c) ((c) & 31)
+#define ALT(c)  (512 + (c))
+#define ESC     27
 
 /* ---- themes: attributes for the 8 color classes, then the frame ---- */
-enum { S_BAR = 8, S_TITLE, S_NUM, S_CURNUM, S_STATUS, S_BOX, S_COUNT };
+enum { S_BAR = 8, S_SEL, S_NUM, S_CURNUM, S_STATUS, S_BOX, S_COUNT };
 static const unsigned char themes[3][S_COUNT] = {
-    /* text key  str  com  num  pre  func type  bar  title num  cur  stat box */
+    /* text key  str  com  num  pre  func type  bar  sel   num  cur  stat box */
     { 0x07,0x09,0x06,0x02,0x0A,0x0D,0x0E,0x0B, 0x70,0x0F,0x08,0x0F,0x1F,0x30 },   /* color */
     { 0x07,0x0F,0x07,0x08,0x07,0x0F,0x07,0x0F, 0x70,0x0F,0x08,0x0F,0x70,0x70 },   /* shades */
     { 0x07,0x0F,0x07,0x07,0x07,0x0F,0x07,0x01, 0x70,0x0F,0x07,0x0F,0x70,0x70 },   /* MDA: 1 is underlined */
@@ -63,6 +65,24 @@ static unsigned char stale[ROWS];
 static int curx = -1, cury = -1;
 static unsigned char inbuf[1024];
 static unsigned inlen;
+
+/* ---- menus: choosing an item is the same as pressing its key ---- */
+#define MENUS    5
+#define MENUW    20             /* width of an open menu */
+#define MENUROWS 2              /* most items in one */
+static const struct menu {
+    const char *title;
+    unsigned char x, n;         /* screen column, items */
+    struct { const char *text; int key; } item[MENUROWS];
+} menus[MENUS] = {
+    { " File ",  0, 2, { { " Save           ^S", CTRL('S') }, { " Quit           ^Q", CTRL('Q') } } },
+    { " Edit ",  6, 0 },
+    { " View ", 12, 2, { { " Next theme     ^T", CTRL('T') }, { " Help           F1", K_F1 } } },
+    { " Git ",  18, 0 },
+    { " Run ",  23, 0 },
+};
+#define MENUEND  28             /* the file name goes right of this */
+static int menu = -1, sel;      /* open menu or -1, item in it */
 
 /* ---- screen ---- */
 
@@ -156,11 +176,33 @@ static void draw_status(void)
     put_text(ROWS - 1, 58, pos, COLS - 58, a);
 }
 
+static void draw_bar(void)
+{
+    int i, n = strlen(name), room = COLS - MENUEND - 4;
+    const char *s = name;
+    put_text(0, 0, "", COLS, th[S_BAR]);
+    for (i = 0; i < MENUS; i++)
+        put_text(0, menus[i].x, menus[i].title, strlen(menus[i].title), th[i == menu ? S_SEL : S_BAR]);
+    if (n > room) { s += n - room; n = room; }          /* the end of a path says more */
+    put_text(0, COLS - 1 - n, s, n, th[S_BAR]);
+    if (dirty) put_text(0, COLS - 3 - n, "\376", 1, th[S_BAR]);
+}
+
+static void draw_menu(void)
+{
+    const struct menu *m = &menus[menu];
+    int i;
+    if (!m->n) put_text(1, m->x, " Nothing here yet", MENUW, th[S_BAR]);
+    for (i = 0; i < m->n; i++)
+        put_text(1 + i, m->x, m->item[i].text, MENUW, th[i == sel ? S_SEL : S_BAR]);
+}
+
 static void draw_help(void)
 {
     static const char *const text[] = {
         "  tscode - Text Studio Code",
         "",
+        "  F10      Menus (or Alt and the first letter)",
         "  Ctrl-S   Save on the PC",
         "  Ctrl-T   Change theme",
         "  Ctrl-Q   Quit (the PC keeps unsaved edits)",
@@ -169,7 +211,7 @@ static void draw_help(void)
         "  Press any key",
     };
     int i;
-    for (i = 0; i < 8; i++) put_text(8 + i, 16, text[i], 48, th[S_BOX]);
+    for (i = 0; i < 9; i++) put_text(8 + i, 16, text[i], 48, th[S_BOX]);
 }
 
 static void draw(void)
@@ -178,19 +220,17 @@ static void draw(void)
     Line *w;
     char out[16];
 
-    if (stale[0]) put_text(0, 0, " tscode   F1 Help   ^S Save   ^T Theme   ^Q Quit", COLS, th[S_BAR]);
-    if (stale[1]) {
-        put_text(1, 0, dirty ? "    \376 " : "      ", 6, th[S_TITLE]);
-        put_text(1, 6, name, COLS - 6, th[S_TITLE]);
-    }
+    if (stale[0]) draw_bar();
     for (r = TOP; r < ROWS - 1; r++) if (stale[r]) draw_line(r);
     if (stale[ROWS - 1]) draw_status();
     memset(stale, 0, ROWS);
     if (help) draw_help();
+    if (menu >= 0) draw_menu();
 
     w = core_line(cy);
     x = GUTTER + (w ? vcol(w, cx) - left : 0);
     y = TOP + cy - top;
+    if (menu >= 0) { x = menus[menu].x; y = 1 + sel; }
     if (x != curx || y != cury) {
         sprintf(out, "\033[%d;%dH", y + 1, x + 1);
         write(1, out, strlen(out));
@@ -249,7 +289,7 @@ static void edited(int ok, unsigned oldy)
             : w->flags & F_LONG ? "This line is too long to edit here" : "Cannot do that right now");
         return;
     }
-    if (!dirty) { dirty = 1; stale[1] = 1; }
+    if (!dirty) { dirty = 1; stale[0] = 1; }
     if (status[0]) say("");
     moved(oldy);
     hmove();
@@ -299,13 +339,47 @@ static void delete(void)
     else if (cy + 1 < total) edited(online && core_join(cy), cy);
 }
 
+/* open menu m, or close with -1 */
+static void show_menu(int m)
+{
+    menu = m; sel = 0;
+    stale[0] = 1;
+    memset(stale + 1, 1, MENUROWS);     /* what the last one covered */
+}
+
+/* a key while a menu is open; returns the key of the item chosen, or 0 */
+static int menu_key(int k)
+{
+    const struct menu *m = &menus[menu];
+    int i;
+    switch (k) {
+    case K_LEFT: show_menu((menu + MENUS - 1) % MENUS); return 0;
+    case K_RIGHT: show_menu((menu + 1) % MENUS); return 0;
+    case K_UP: if (m->n) sel = (sel + m->n - 1) % m->n; return 0;
+    case K_DOWN: if (m->n) sel = (sel + 1) % m->n; return 0;
+    case ESC: case K_F10: show_menu(-1); return 0;
+    case '\r': case '\n':
+        k = m->n ? m->item[sel].key : 0;
+        show_menu(-1);
+        return k;
+    }
+    for (i = 0; i < m->n; i++)          /* the shortcuts it shows work too */
+        if (k == m->item[i].key) { show_menu(-1); return k; }
+    return 0;
+}
+
 static int on_key(int k)
 {
-    char c = k;
+    char c;
+    int i;
     Line *w = core_line(cy);
 
     if (help) { help = 0; redraw_all(); return 0; }
+    for (i = 0; i < MENUS; i++)
+        if (k == ALT(menus[i].title[1])) { show_menu(i); return 0; }
+    if (menu >= 0 && !(k = menu_key(k))) return 0;
     switch (k) {
+    case K_F10: show_menu(0); break;
     case CTRL('Q'): return 1;
     case CTRL('S'): if (online && core_send('S')) say("Saving..."); break;
     case CTRL('T'):
@@ -343,12 +417,12 @@ static int on_key(int k)
         else edited(insert("    ", TABW - cx % TABW), cy);
         break;
     default:
-        if (k >= 32 && k < 256) edited(insert(&c, 1), cy);
+        if (k >= 32 && k < 256) { c = k; edited(insert(&c, 1), cy); }
     }
     return 0;
 }
 
-/* the console sends ESC [ x for movement keys and ESC a.. for F1.. */
+/* the console sends ESC [ x for movement keys, ESC a.. for F1.. and ESC A.. for Alt-A.. */
 static int keys(void)
 {
     static const char final[] = "ABDCHF";
@@ -358,11 +432,11 @@ static int keys(void)
     while (i < n) {
         int k = b[i++];
         const char *p;
-        if (k == 27) {
+        if (k == ESC) {
             if (i >= n) {                       /* the rest may be just behind */
                 usleep(20000);
                 n = read(0, b, sizeof(b)); i = 0;
-                if (n <= 0) return 0;
+                if (n <= 0) return on_key(ESC); /* no, it was the Esc key */
             }
             k = b[i++];
             if (k == '[') {
@@ -374,7 +448,7 @@ static int keys(void)
                     if (i < n && b[i] == '~') i++;
                     k = k == '5' ? K_PGUP : k == '6' ? K_PGDN : k == '3' ? 127 : 0;
                 }
-            } else k = k == 'a' ? K_F1 : 0;
+            } else k = k == 'a' ? K_F1 : k == 'j' ? K_F10 : k >= 'A' && k <= 'Z' ? ALT(k) : 0;
         }
         if (k && on_key(k)) return 1;
     }
@@ -407,7 +481,7 @@ static void message(int type, uint16_t seq, unsigned char *p, unsigned len)
         core_msg(type, seq, p, len);
         p[len] = 0;
         say((char *)p + 1);
-        if (!p[0] && !oqlen && dirty) { dirty = 0; stale[1] = 1; }
+        if (!p[0] && !oqlen && dirty) { dirty = 0; stale[0] = 1; }
         break;
     default:
         core_msg(type, seq, p, len);

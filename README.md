@@ -8,8 +8,6 @@ This is an early version. It opens, edits, colors and saves one file at a time. 
 
 ## Roadmap
 
-- Randomize pairing code
-- A real menu bar
 - Selection, copy, paste
 - Search
 - Undo, redo
@@ -47,6 +45,7 @@ and type the pairing code the PC printed. `tscode -m` starts with shades instead
 | Key | |
 |---|---|
 | F1 | Help |
+| F10, or Alt-F, E, V, G, R | Menus: arrows move, Enter chooses, Esc closes |
 | Ctrl-S | Save on the PC |
 | Ctrl-T | Next theme (color, shades, mono) |
 | Ctrl-Q | Quit |
