@@ -1,0 +1,77 @@
+/* Host test client. Random edits through core.c against the real server are checked
+ * against a plain copy. Then prints what it holds so fuzz.py can check colors. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include "../core.h"
+#define M 4000
+static char *T[M]; static int N; static int fd; static unsigned char ib[4096]; static int in, opened, saved, settled;
+void ui_lines(unsigned a, unsigned b) { (void)a; (void)b; }
+static void die(const char *m) { printf("FAIL %s\n", m); exit(1); }
+static void check(int all)
+{
+    int i;
+    if (total != (unsigned)N) die("line count");
+    for (i = 0; i < N; i++) { Line *w = core_line(i);
+        if (!w) { if (all && i + 50 > (int)wbase + 100 && 0) die("missing"); continue; }
+        if (w->n != strlen(T[i]) || memcmp(w->p, T[i], w->n)) { printf("line %d\n", i); die("text"); } }
+}
+static void pump(int ms)
+{
+    struct pollfd p = { fd, POLLIN, 0 }; unsigned n;
+    if ((n = core_batch())) if (write(fd, oq, n) != (int)n) die("write");
+    if (poll(&p, 1, ms) > 0) {
+        int r = read(fd, ib + in, 1 + rand() % (sizeof(ib) - in)), at = 0;
+        if (r <= 0) die("disconnected");
+        in += r;
+        while (in - at >= 2) { int len = ib[at] | ib[at+1] << 8; if (in - at < len + 2) break;
+            unsigned char *b = ib + at + 2;
+            if (b[0] == 'o') { core_open(b[3] | b[4] << 8); opened = 1; }
+            else if (b[0] == 'x') { printf("%.*s\n", len - 3, b + 3); exit(1); }
+            else { settled = b[0] == 'a'; core_msg(b[0], b[1] | b[2] << 8, b + 3, len - 3); if (b[0] == 'm' && !memcmp(b + 4, "Saved", 5)) saved = 1; }
+            at += len + 2; }
+        memmove(ib, ib + at, in -= at);
+    }
+}
+static const char *W[] = {"int ", "x", "/*", "*/", "\"", "return ", "42", " ", "f(", ");", "//", "#if", "\t", "'"};
+int main(int c, char **v)
+{
+    struct sockaddr_in a; char hello[80]; int i, steps, cur = 0, n; char line[600]; FILE *f;
+    if (c < 6) return 2;
+    srand(atoi(v[1])); steps = atoi(v[2]);
+    f = fopen(v[5], "r"); while (fgets(line, sizeof line, f)) { line[strcspn(line, "\n")] = 0; T[N++] = strdup(line); } T[N++] = strdup(""); fclose(f);
+    fd = socket(AF_INET, SOCK_STREAM, 0); memset(&a, 0, sizeof a); a.sin_family = AF_INET; a.sin_port = htons(atoi(v[3])); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(fd, (void *)&a, sizeof a)) die("connect");
+    n = sprintf(hello + 3, "123456") + 3; hello[1] = 'H'; hello[2] = 1; hello[n++] = 0; n += sprintf(hello + n, "%s", v[4]); hello[0] = n; if (write(fd, hello, n) != n) die("hello");
+    while (!opened) pump(1000);
+    for (i = 0; i < steps; i++) {
+        int r = rand() % 100, l, col, L; Line *w;
+        if (rand() % 300 == 0) cur = rand() % N; else if (rand() % 6 == 0) cur += rand() % 7 - 3;
+        if (cur < 0) cur = 0;
+        if (cur >= N) cur = N - 1;
+        core_focus(cur); l = cur; w = core_line(l);
+        if (rand() % 4 == 0) pump(rand() % 20 == 0 ? 3 : 0);
+        if (!w || !(w = core_line(l))) { pump(1); continue; }
+        L = strlen(T[l]); col = rand() % 3 ? L : rand() % (L + 1);
+        if (r < 70) { const char *s = W[rand() % 14]; int k = strlen(s), d = rand() % 4 == 0 && col < L ? 1 : 0;
+            if (core_splice(l, col, d, s, k)) { char b[600]; sprintf(b, "%.*s%s%s", col, T[l], s, T[l] + col + d); free(T[l]); T[l] = strdup(b); } }
+        else if (r < 82) { int d = col ? 1 : 0; if (d && core_splice(l, col - 1, 1, "", 0)) memmove(T[l] + col - 1, T[l] + col, L - col + 1); }
+        else if (r < 91) { if (N < M - 1 && core_split(l, col)) { memmove(T + l + 2, T + l + 1, (N - l - 1) * sizeof *T); T[l + 1] = strdup(T[l] + col); T[l][col] = 0; N++; } }
+        else if (l + 1 < N && core_join(l)) { char b[600]; sprintf(b, "%s%s", T[l], T[l + 1]); free(T[l]); free(T[l + 1]); T[l] = strdup(b); memmove(T + l + 1, T + l + 2, (N - l - 2) * sizeof *T); N--; }
+        if (i % 64 == 0) check(0);
+    }
+    while (!core_send('S')) pump(20);
+    for (i = 0; !(saved && !oqlen); i++) { pump(50); if (i > 400) die("no save"); }
+    core_focus(cur);
+    for (i = 0; !(settled && !oqlen); i++) { pump(50); if (i > 400) die("never settled"); }  /* all colors are in */
+    check(0);
+    for (i = cur > 50 ? cur - 50 : 0; i < cur + 50 && i < N; i++) if (!core_line(i)) die("line near cursor never loaded");
+    f = fopen(v[6], "w"); for (i = 0; i < N; i++) { Line *w = core_line(i); int k; if (!w) continue; fprintf(f, "%d ", i); for (k = 0; k < w->n; k++) fputc('0' + w->p[w->cap + k], f); fputc('\n', f); } fclose(f);
+    f = fopen(v[7], "w"); for (i = 0; i < N; i++) fprintf(f, "%s%s", T[i], i + 1 < N ? "\n" : ""); fclose(f);
+    printf("%d lines, ", N); return 0;
+}

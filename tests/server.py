@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+"""What the server must refuse and what it must never lose."""
+import os, signal, socket, struct, subprocess, sys, tempfile, time
+from concurrent.futures import ThreadPoolExecutor
+top = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+root = tempfile.mkdtemp(prefix="tscode-server-"); proj = root + "/proj"; os.mkdir(proj)
+def put(p, d): open(p, "wb").write(d)
+def get(p): return open(p, "rb").read()
+put(root + "/secret", b"x"); os.symlink(root + "/secret", proj + "/link"); put(proj + "/bin", b"a\0b")
+put(proj + "/dos.txt", b"one\r\ntwo\r\n"); put(proj + "/a.c", b"int a;\n"); os.chmod(proj + "/a.c", 0o755); put(proj + "/odd", b"\xff\xe9 caf\xe9\r\nx\n")
+class Srv:
+    def __init__(self, port):
+        self.port = port; self.p = subprocess.Popen([top + "/tscode-server", "-b", "127.0.0.1", "-p", str(port), "-c", "123456", proj], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.p.stdout.readline(); self.p.stdout.readline()
+    def stop(self): self.p.send_signal(signal.SIGINT); return self.p.communicate(timeout=10)[0]
+class C:
+    def __init__(self, s, path, code=b"123456"):
+        self.s = socket.create_connection(("127.0.0.1", s.port), 15); self.f = self.s.makefile("rb")
+        self.op(b"H", b"\1" + code + b"\0" + path); self.first = self.msg()
+    def op(self, k, a=b""): self.s.sendall(bytes([len(a) + 2]) + k + a)
+    def msg(self):
+        h = self.f.read(2)
+        return self.f.read(struct.unpack("<H", h)[0]) if len(h) == 2 else b""
+    def until(self, k):
+        while (m := self.msg()) and m[:1] != k: pass
+        return m
+bad = 0
+def ok(name, cond):
+    global bad; bad += not cond; print("ok  " if cond else "FAIL", name)
+base = 41000 + os.getpid() % 9000
+s = Srv(base)
+for p in (b"../secret", b"link", root.encode() + b"/secret", b"bin", b".", b"nodir/x"): ok(f"refuses {p.decode()[-12:]}", C(s, p).first[:1] == b"x")
+c = C(s, b"dos.txt"); c.op(b"R", b"\0\0\3\0!"); c.op(b"N", b"\1\0\1"); c.op(b"S"); c.until(b"m"); ok("keeps CRLF", get(proj + "/dos.txt") == b"one!\r\nt\r\nwo\r\n")
+c = C(s, b"odd"); c.op(b"R", b"\1\0\0\1"); c.op(b"S"); c.until(b"m"); ok("keeps odd bytes", get(proj + "/odd") == b"\xff\xe9 caf\xe9\r\n\n")
+c = C(s, b"a.c"); c.op(b"R", b"\0\0\0\0X"); c.until(b"a"); c.s.close(); time.sleep(.2)
+c = C(s, b"a.c"); ok("unsaved edits survive a disconnect", c.first[5] == 1); c.op(b"G", b"\0\0\1"); ok("and come back", b"Xint a;" in c.until(b"t"))
+put(proj + "/a.c", b"other change\n"); c.op(b"S"); m = c.until(b"m"); ok("warns when the file changed on disk", b"changed on the PC" in m and get(proj + "/a.c") == b"other change\n")
+c.op(b"S"); c.until(b"m"); ok("second save overwrites, mode kept", get(proj + "/a.c") == b"Xint a;\n" and os.stat(proj + "/a.c").st_mode & 0o777 == 0o755)
+c.op(b"R", b"\0\0\0\0Y"); c.until(b"a"); out = s.stop(); ok("stopping keeps unsaved work beside the file", get(proj + "/a.c.unsaved") == b"YXint a;\n" and get(proj + "/a.c") == b"Xint a;\n" and "Traceback" not in out)
+s = Srv(base + 1)
+with ThreadPoolExecutor(12) as ex: r = list(ex.map(lambda i: C(s, b"a.c", b"%06d" % i).first, range(12)))
+ok("wrong codes refused", all(m[:1] == b"x" for m in r)); ok("locked after ten, even for the right code", C(s, b"a.c").first[:1] == b"x")
+s.stop(); s = Srv(base + 2); c = C(s, b"a.c"); c.op(b"R", b"\x99\0\0\0Z"); ok("bad line number refused", c.until(b"x")[:1] == b"x"); s.stop()
+left = [n for n in os.listdir(proj) if "tscode-" in n]; ok("no temporary files left", not left)
+sys.exit(bad > 0)

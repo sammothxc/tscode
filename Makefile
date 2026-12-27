@@ -5,5 +5,11 @@ CFLAGS = -mcmodel=small -melks-libc -mtune=i8086 -Wall -Os
 tscode: tscode.c core.c core.h
 	$(CC) $(CFLAGS) -maout-heap=36000 -maout-stack=3072 -o $@ tscode.c core.c
 
+test:
+	python3 tests/server.py
+	python3 tests/fuzz.py
+
 clean:
 	rm -f tscode
+
+.PHONY: test clean
