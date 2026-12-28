@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import highlight  # noqa: E402
 
 print = functools.partial(print, flush=True)
-VERSION = 3
+VERSION = 4
 LMAX = 250              # longest line the client can edit
 NEAR = 250              # lines this far from the last request are forgotten
 MAX_LINES = 32000
@@ -165,13 +165,24 @@ class Session:
         self.top = None         # first file list row on the client's screen
         self.listed = None      # what it was last sent
         self.ids, self.paths = {}, []   # the numbers it knows paths by
+        self.opened = {}        # doc -> the numbers it was opened by
 
     def send(self, kind, payload=b""):
         body = kind.encode() + struct.pack("<H", self.seq & 0xFFFF) + payload
         self.w.write(struct.pack("<H", len(body)) + body)
 
     def message(self, text):
-        self.send("m", bytes([self.doc.dirty]) + text.encode("ascii", "replace")[:76])
+        self.send("m", text.encode("ascii", "replace")[:76])
+
+    def number(self, path):
+        if path not in self.ids:
+            self.paths.append(path)
+            self.ids[path] = len(self.paths)
+        return self.ids[path]
+
+    def saved(self, doc):
+        for n in self.opened.get(doc, ()):
+            self.send("d", struct.pack("<H", n))
 
     def open(self, path, switch=False):
         doc = self.server.open(path)
@@ -182,7 +193,9 @@ class Session:
             if ch == "/" and not switch:
                 self.server.expanded.add(rel[:i + 1])
         name = rel.encode("ascii", "replace")
-        self.send("o", struct.pack("<HBB", len(doc.lines), doc.dirty, doc.tabs) + name[-60:])
+        n = self.number(path if switch else rel)
+        self.opened.setdefault(doc, set()).add(n)
+        self.send("o", struct.pack("<HBBH", len(doc.lines), doc.dirty, doc.tabs, n) + name[-60:])
         if doc.dirty and not switch:
             self.message("Restored your unsaved changes")
         elif doc.stamp is None:
@@ -201,7 +214,6 @@ class Session:
             return
         root, marks, shown = self.server.root, self.marks, self.server.expanded
         unsaved = {os.path.relpath(d.path, root) for d in self.server.docs.values() if d.dirty}
-        this = os.path.relpath(self.doc.path, root)
         inside = {}                                     # folders with changes in them
         for path, mark in [(p, ord(m)) for p, m in marks.items()] + [(p, UNSAVED) for p in unsaved]:
             for i, ch in enumerate(path):
@@ -210,16 +222,12 @@ class Session:
         rows = self.server.tree()
         out = struct.pack("<HH", len(rows), self.top)
         for path, depth in rows[self.top:self.top + LIST_ROWS]:
-            if path not in self.ids:
-                self.paths.append(path)
-                self.ids[path] = len(self.paths)
             flags, mark = min(depth, 7), ord(" ")
             if path.endswith("/"):
                 flags |= 8 | (path in shown) << 4
                 if path not in shown:
                     mark = inside.get(path, mark)
             else:
-                flags |= (path == this) << 5
                 if path in unsaved:
                     mark = UNSAVED
                 elif path in marks:
@@ -227,7 +235,7 @@ class Session:
             if mark == ord(" ") and any(path.startswith(p) for p in marks if p == "" or p.endswith("/")):
                 mark = ord("?")
             name = path.rstrip("/").rsplit("/", 1)[-1].encode("ascii", "replace")[:20]
-            out += struct.pack("<HBBB", self.ids[path], flags, mark, len(name)) + name
+            out += struct.pack("<HBBB", self.number(path), flags, mark, len(name)) + name
         if out != self.listed:
             self.send("l", out)
             self.listed = out
@@ -277,6 +285,7 @@ class Session:
             try:
                 doc.save()
                 self.poke.set()
+                self.saved(doc)
                 self.message("Saved")
                 self.list()
             except OSError as e:
@@ -393,19 +402,21 @@ class Server:
         if not self.auto:
             return False
         s, problem = self.current, None
+        name = os.path.basename(doc.path)[:20]
         if doc.stamp and not os.path.exists(doc.path):
-            problem = "Not auto saved: the file is gone from the PC. Ctrl-S restores it"
+            problem = f"Not auto saved: {name} is gone from the PC. Ctrl-S restores it"
         elif doc.changed_on_disk():
-            problem = "Not auto saved: it changed on the PC. Ctrl-S overwrites it"
+            problem = f"Not auto saved: {name} changed on the PC. Ctrl-S overwrites it"
         else:
             try:
                 doc.save()
             except OSError as e:
-                problem = f"Not auto saved: {e.strerror}"
-        if s and s.doc is doc:
-            s.warned = s.warned or problem is not None
-            s.message(problem or "")
-        if s and s.doc and not problem:
+                problem = f"{name} not auto saved: {e.strerror}"
+        if s and s.doc and problem:
+            s.warned = s.warned or s.doc is doc
+            s.message(problem)
+        elif s and s.doc:
+            s.saved(doc)
             s.poke.set()
             s.list()
         return not problem

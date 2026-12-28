@@ -23,23 +23,23 @@
 #include <arpa/inet.h>
 #include "core.h"
 
-#define VERSION  3
+#define VERSION  4
 #define PORT     8088
 #define COLS     80
 #define ROWS     25
-#define TOP      1              /* first text row */
+#define TOP      2              /* first text row, under the tabs */
 #define TEXTROWS (ROWS - TOP - 1)
 #define GUTTER   6
 #define TEXTCOLS (COLS - GUTTER - panel)
 #define PANEL    22             /* width of the file list with its border */
-#define FTOP     (TOP + 1)      /* its first row, under the heading */
+#define FTOP     2              /* its first row, under the heading */
 #define FROWS    (ROWS - FTOP - 1)
 #define TABW     4
 
 #define MK_FP(s, o) ((void __far *)((unsigned long)(s) << 16 | (unsigned)(o)))
 #define BIOS(o)     (*(volatile unsigned char __far *)MK_FP(0x40, o))
 
-enum { K_UP = 256, K_DOWN, K_LEFT, K_RIGHT, K_HOME, K_END, K_PGUP, K_PGDN, K_INS, K_F1, K_F2, K_F10 };
+enum { K_UP = 256, K_DOWN, K_LEFT, K_RIGHT, K_HOME, K_END, K_PGUP, K_PGDN, K_INS, K_F1, K_F2, K_F3, K_F4, K_F10 };
 #define CTRL(c) ((c) & 31)
 #define ALT(c)  (512 + (c))
 #define ESC     27
@@ -61,13 +61,27 @@ static struct termios saved_tty;
 static int sock = -1, online;
 static char name[64], status[80];
 static char branch[24], lang[12];       /* for the status bar, from the PC */
-static int dirty, tabs, opened, help;
+static int tabs, opened, help;
 static int waiting;             /* asked for another file: nothing may be queued until it is here */
+static int held[32], nheld;     /* keys typed meanwhile */
 
 static unsigned cy, cx, want;   /* cursor line, column, column to return to */
 static unsigned top, left;      /* first line and screen column shown */
 static unsigned char stale[ROWS], fstale[ROWS];  /* rows to redraw: text, file list */
 static int curx = -1, cury = -1;
+
+/* ---- tabs: only the one on screen has its lines here, the rest are a name and a place ---- */
+#define TABS 10
+static struct tab {
+    unsigned id;                /* the PC's number for the file, 0 in an empty tab */
+    unsigned cy, cx, want, top, left;
+    unsigned char dirty;
+    char name[21];
+} tab[TABS];
+static int ntabs = 1, cur;
+static int prev = -1;           /* while waiting: the tab still on screen, -1 if it was closed */
+static int blank = 1;           /* no file on screen */
+static unsigned loaded;         /* the file the queued edits are for */
 static unsigned char inbuf[1024];
 static unsigned inlen;
 
@@ -75,7 +89,6 @@ static unsigned inlen;
 #define FD_DEPTH 7
 #define FD_DIR   8
 #define FD_OPEN  16             /* a folder showing its files */
-#define FD_THIS  32             /* the file being edited */
 static struct { unsigned id; unsigned char flags, mark; char name[21]; } files[FROWS];
 static unsigned ftop, fsel, ftotal;
 static int panel = PANEL;       /* its width, 0 when hidden */
@@ -84,15 +97,17 @@ static int infiles, fask;       /* keys go to the list; it needs asking for */
 /* ---- menus: choosing an item is the same as pressing its key ---- */
 #define MENUS    5
 #define MENUW    20             /* width of an open menu */
-#define MENUROWS 3              /* most items in one */
+#define MENUROWS 5              /* most items in one */
 static const struct menu {
     const char *title;
     unsigned char x, n;         /* screen column, items */
     struct { const char *text; int key; } item[MENUROWS];
 } menus[MENUS] = {
-    { " File ",  0, 3, { { " Save           ^S", CTRL('S') }, { " Settings       F2", K_F2 }, { " Quit           ^Q", CTRL('Q') } } },
+    { " File ",  0, 5, { { " New tab        ^T", CTRL('T') }, { " Save           ^S", CTRL('S') },
+                      { " Close tab      ^W", CTRL('W') }, { " Settings       F2", K_F2 }, { " Quit           ^Q", CTRL('Q') } } },
     { " Edit ",  6, 0 },
-    { " View ", 12, 3, { { " File list      ^B", CTRL('B') }, { " Next theme     ^T", CTRL('T') }, { " Help           F1", K_F1 } } },
+    { " View ", 12, 4, { { " File list      ^B", CTRL('B') }, { " Next tab       F4", K_F4 },
+                      { " Previous tab   F3", K_F3 }, { " Help           F1", K_F1 } } },
     { " Git ",  18, 0 },
     { " Run ",  23, 0 },
 };
@@ -134,6 +149,7 @@ void ui_lines(unsigned from, unsigned to)
 }
 
 static void redraw_text(void) { memset(stale + TOP, 1, TEXTROWS); }
+static void redraw_tabs(void) { stale[0] = stale[1] = 1; }
 static void redraw_all(void) { memset(stale, 1, ROWS); memset(fstale, 1, ROWS); }
 
 static void say(const char *s)
@@ -208,12 +224,12 @@ static void draw_file(int row)
         int f = files[i].flags;
         d = (f & FD_DEPTH) * 2;
         if (d > 8) d = 8;
-        s[1 + d] = f & FD_DIR ? (f & FD_OPEN ? 0x1F : '+') : f & FD_THIS ? 0x10 : ' ';
+        s[1 + d] = f & FD_DIR ? (f & FD_OPEN ? 0x1F : '+') : files[i].id == tab[cur].id ? 0x10 : ' ';
         n = strlen(files[i].name);
         if (n > PANEL - 7 - d) { n = PANEL - 7 - d; s[3 + d + n] = '~'; }
         memcpy(s + 3 + d, files[i].name, n);
         s[PANEL - 3] = files[i].mark;
-        if (f & FD_THIS) a = th[S_CURNUM];
+        if (files[i].id == tab[cur].id) a = th[S_CURNUM];
         if (infiles && ftop + i == fsel) a = th[S_BAR];
     }
     put_text(row, 0, s, PANEL - 1, a);
@@ -225,8 +241,8 @@ static void draw_status(void)
 {
     char right[48];
     int a = th[S_STATUS], x = online ? 1 : 9, n, b = strlen(branch), m = strlen(status);
-    n = sprintf(right, "  Ln %u, Col %u ", cy + 1, cx + 1);
-    if (x + m + n + 2 + (int)strlen(lang) <= COLS) n += sprintf(right + n, "  %s ", lang);
+    n = blank ? 0 : sprintf(right, "  Ln %u, Col %u ", cy + 1, cx + 1);
+    if (!blank && x + m + n + 2 + (int)strlen(lang) <= COLS) n += sprintf(right + n, "  %s ", lang);
     put_text(ROWS - 1, 0, online ? "" : " OFFLINE ", COLS, a);
     if (b && x + b + 2 + m + n <= COLS) {
         put_text(ROWS - 1, x, branch, b, a);
@@ -245,7 +261,28 @@ static void draw_bar(void)
         put_text(0, menus[i].x, menus[i].title, strlen(menus[i].title), th[i == menu ? S_SEL : S_BAR]);
     if (n > room) { s += n - room; n = room; }          /* the end of a path says more */
     put_text(0, COLS - 1 - n, s, n, th[S_BAR]);
-    if (dirty) put_text(0, COLS - 3 - n, "\376", 1, th[S_BAR]);
+    if (n && tab[cur].dirty) put_text(0, COLS - 3 - n, "\376", 1, th[S_BAR]);
+}
+
+static int tab_text(int i, char *s)
+{
+    return sprintf(s, " %s%c\263", tab[i].id ? tab[i].name : "(new)", tab[i].dirty ? '\376' : ' ');
+}
+
+static void draw_tabs(void)
+{
+    char s[28];
+    int i, x, first = 0;
+    for (;; first++) {                  /* scroll until the current one fits */
+        for (x = panel, i = first; i <= cur; i++) x += tab_text(i, s);
+        if (x <= COLS || first == cur) break;
+    }
+    for (x = panel, i = first; i < ntabs && x < COLS; i++) {
+        int n = tab_text(i, s);
+        put_text(1, x, s, x + n > COLS ? COLS - x : n, th[i == cur ? S_SEL : S_BAR]);
+        x += n;
+    }
+    put_text(1, x, "", COLS - x, th[S_BAR]);
 }
 
 static void draw_menu(void)
@@ -263,9 +300,11 @@ static void draw_help(void)
         "  tscode - Text Studio Code",
         "",
         "  F10      Menus (or Alt and the first letter)",
-        "  Ctrl-S   Save on the PC",
         "  Ctrl-B   File list: go to it, or hide it",
-        "  Ctrl-T   Change theme",
+        "  Ctrl-T   New tab",
+        "  Ctrl-W   Close the tab",
+        "  F3 F4    Previous and next tab",
+        "  Ctrl-S   Save on the PC",
         "  F2       Settings",
         "  Ctrl-Q   Quit (the PC keeps unsaved edits)",
         "  Home End PgUp PgDn and arrows move",
@@ -273,7 +312,7 @@ static void draw_help(void)
         "  Press any key",
     };
     int i;
-    for (i = 0; i < 11; i++) put_text(8 + i, 16, text[i], 48, th[S_BOX]);
+    for (i = 0; i < 13; i++) put_text(7 + i, 16, text[i], 48, th[S_BOX]);
 }
 
 static void draw_settings(void)
@@ -298,9 +337,10 @@ static void draw(void)
     char out[16];
 
     if (stale[0]) draw_bar();
-    for (r = TOP; r < ROWS - 1; r++) {
+    if (stale[1]) draw_tabs();
+    for (r = 1; r < ROWS - 1; r++) {
         if (panel && fstale[r]) draw_file(r);
-        if (stale[r]) draw_line(r);
+        if (r >= TOP && stale[r]) draw_line(r);
     }
     if (stale[ROWS - 1]) draw_status();
     memset(stale, 0, ROWS);
@@ -329,7 +369,7 @@ static void moved(unsigned oldy)
     Line *w = core_line(cy);
     unsigned x;
     if (w && cx > w->n) cx = w->n;
-    core_focus(cy);
+    if (!blank && !waiting) core_focus(cy);
     if (cy < top || cy >= top + TEXTROWS) {
         if (cy < top) top = cy; else top = cy - TEXTROWS + 1;
         redraw_text();
@@ -373,7 +413,7 @@ static void edited(int ok, unsigned oldy)
             : w->flags & F_LONG ? "This line is too long to edit here" : "Cannot do that right now");
         return;
     }
-    if (!dirty) { dirty = 1; stale[0] = 1; }
+    if (!tab[cur].dirty) { tab[cur].dirty = 1; redraw_tabs(); }
     if (status[0]) say("");
     moved(oldy);
     hmove();
@@ -449,6 +489,14 @@ static void file_go(int to)
     fask = 1;
 }
 
+/* leave the selection on the file on screen, if it is in view */
+static void find_file(void)
+{
+    int i;
+    if (!infiles && !blank)
+        for (i = 0; i < FROWS; i++) if (files[i].id == tab[cur].id) fsel = ftop + i;
+}
+
 /* rows from the PC: id(2) flags mark n name(n) */
 static void file_rows(unsigned char *p, unsigned len)
 {
@@ -465,9 +513,9 @@ static void file_rows(unsigned char *p, unsigned len)
         files[i].id = p[0] | p[1] << 8;
         files[i].flags = p[2]; files[i].mark = p[3];
         memcpy(files[i].name, p + 5, n);
-        if (!infiles && (p[2] & FD_THIS)) fsel = ftop + i;
         p += 5 + n;
     }
+    find_file();
     file_go(fsel);
 }
 
@@ -475,6 +523,127 @@ static void focus_files(int on)
 {
     infiles = on;
     memset(fstale + FTOP, 1, FROWS);
+}
+
+/* ---- tabs ---- */
+
+static int ask_file(unsigned id)
+{
+    if (!online || !core_ask('E', id)) {
+        say(online ? "Cannot do that right now" : "The connection is gone");
+        return 0;
+    }
+    waiting = 1;
+    say("Opening...");
+    return 1;
+}
+
+static void insert_tab(int at)
+{
+    memmove(tab + at + 1, tab + at, (ntabs - at) * sizeof(tab[0]));
+    memset(tab + at, 0, sizeof(tab[0]));
+    ntabs++;
+}
+
+static void remove_tab(int at)
+{
+    ntabs--;
+    memmove(tab + at, tab + at + 1, (ntabs - at) * sizeof(tab[0]));
+}
+
+/* remember the place in the tab on screen */
+static void leave_tab(void)
+{
+    struct tab *t = &tab[cur];
+    if (blank) return;
+    t->cy = cy; t->cx = cx; t->want = want; t->top = top; t->left = left;
+}
+
+/* the current tab has no file: show nothing, and go choose one */
+static void go_blank(void)
+{
+    core_open(0);
+    cy = cx = want = top = left = 0;
+    name[0] = 0;
+    blank = 1;
+    panel = PANEL;
+    infiles = 1;
+    redraw_all();
+}
+
+/* the file asked for did not come: back to what is still on screen */
+static void tab_failed(void)
+{
+    if (prev == cur) memset(&tab[cur], 0, sizeof(tab[0]));      /* it was for an empty tab */
+    else {
+        remove_tab(cur);
+        if (prev > cur) prev--;
+        if (prev >= 0) cur = prev;
+        else {
+            if (cur > ntabs) cur = ntabs;
+            insert_tab(cur);
+            go_blank();
+        }
+    }
+    prev = -1;
+    redraw_all();
+}
+
+static void go_tab(int n)
+{
+    if (n == cur) return;
+    if (tab[n].id && !ask_file(tab[n].id)) return;
+    leave_tab();
+    prev = cur;
+    cur = n;
+    if (tab[n].id) redraw_all(); else go_blank();
+}
+
+static void new_tab(void)
+{
+    int i;
+    for (i = 0; i < ntabs; i++) if (!tab[i].id) break;          /* one empty tab is enough */
+    if (i == TABS) { say("Too many tabs. Ctrl-W closes one"); return; }
+    leave_tab();
+    if (i < ntabs) cur = i; else insert_tab(++cur);
+    go_blank();
+}
+
+static void close_tab(void)
+{
+    int n = cur + 1 < ntabs ? cur + 1 : cur - 1, unsaved = tab[cur].dirty && !autosave;
+    if (n < 0) { memset(tab, 0, sizeof(tab[0])); go_blank(); }
+    else {
+        if (tab[n].id && !ask_file(tab[n].id)) return;
+        remove_tab(cur);
+        if (n > cur) n--;
+        cur = n;
+        prev = -1;
+        if (tab[cur].id) redraw_all(); else go_blank();
+    }
+    if (unsaved) say("Closed. The PC keeps its unsaved edits");
+}
+
+/* a file was chosen in the list */
+static void choose(unsigned id, const char *s)
+{
+    int i;
+    for (i = 0; i < ntabs; i++) if (tab[i].id == id) break;
+    if (i < ntabs) { if (i == cur) focus_files(0); else go_tab(i); return; }
+    if (!blank && ntabs == TABS) { say("Too many tabs. Ctrl-W closes one"); return; }
+    if (!ask_file(id)) return;
+    leave_tab();
+    prev = cur;
+    if (!blank) insert_tab(++cur);
+    tab[cur].id = id;
+    strcpy(tab[cur].name, s);
+    redraw_tabs();
+}
+
+/* does the key mean the same in the list and in an empty tab? */
+static int everywhere(int k)
+{
+    return k >= K_F1 && k <= K_F10 ? 1 : k < 32 && k != 8 && k != '\t' && k != '\r' && k != '\n' && k != ESC;
 }
 
 /* a key while in the list; returns it if it means the same everywhere, else 0 */
@@ -494,13 +663,11 @@ static int file_key(int k)
         /* fall through */
     case '\r': case '\n':
         if (!id) return 0;
-        if (f & FD_THIS) { focus_files(0); return 0; }
-        if (!online || !core_ask('E', id)) say(online ? "Cannot do that right now" : "The connection is gone");
-        else if (!(f & FD_DIR)) { waiting = 1; say("Opening..."); }
+        if (!(f & FD_DIR)) choose(id, files[i].name);
+        else if (!online || !core_ask('E', id)) say(online ? "Cannot do that right now" : "The connection is gone");
         return 0;
-    case 8: case '\t': return 0;
     }
-    return k < 32 || k == K_F1 || k == K_F2 || k == K_F10 ? k : 0;
+    return everywhere(k) ? k : 0;
 }
 
 /* to the list, showing it if needed; from the list, hide it */
@@ -610,7 +777,7 @@ static int menu_key(int k)
     return 0;
 }
 
-static int on_key(int k)
+static int do_key(int k)
 {
     char c;
     int i;
@@ -621,16 +788,16 @@ static int on_key(int k)
     for (i = 0; i < MENUS; i++)
         if (k == ALT(menus[i].title[1])) { show_menu(i); return 0; }
     if (menu >= 0 && !(k = menu_key(k))) return 0;
-    if (waiting && online && k != CTRL('Q')) return 0;
     if (infiles && !(k = file_key(k))) return 0;
+    if (blank && !everywhere(k)) { say("This tab is empty. Ctrl-B, then choose a file"); return 0; }
     switch (k) {
     case K_F10: show_menu(0); break;
     case CTRL('Q'): return 1;
-    case CTRL('S'): if (online && core_send('S')) say("Saving..."); break;
-    case CTRL('T'):
-        change(SET_THEME, 1);
-        say(theme_names[theme]);
-        break;
+    case CTRL('S'): if (online && !blank && core_send('S')) say("Saving..."); break;
+    case CTRL('T'): new_tab(); break;
+    case CTRL('W'): close_tab(); break;
+    case K_F3: go_tab((cur + ntabs - 1) % ntabs); break;
+    case K_F4: go_tab((cur + 1) % ntabs); break;
     case CTRL('B'): toggle_files(); break;
     case K_F1: help = 1; break;
     case K_F2: setting = 0; break;
@@ -668,6 +835,25 @@ static int on_key(int k)
     return 0;
 }
 
+/* keys that come while a file is on its way are for that file: keep them */
+static int on_key(int k)
+{
+    if (!online || (opened && !waiting && !nheld)) return do_key(k);
+    if (k == CTRL('Q') && nheld && held[nheld - 1] == k) return 1;      /* insisting */
+    if (nheld < (int)(sizeof(held) / sizeof(held[0]))) held[nheld++] = k;
+    return 0;
+}
+
+static int release_keys(void)
+{
+    while (nheld && (!online || (opened && !waiting && (blank || core_line(cy))))) {
+        int k = held[0];
+        memmove(held, held + 1, --nheld * sizeof(held[0]));
+        if (do_key(k)) return 1;
+    }
+    return 0;
+}
+
 /* the console sends ESC [ x for movement keys, ESC a.. for F1.. and ESC A.. for Alt-A.. */
 static int keys(void)
 {
@@ -694,7 +880,8 @@ static int keys(void)
                     if (i < n && b[i] == '~') i++;
                     k = k == '5' ? K_PGUP : k == '6' ? K_PGDN : k == '3' ? 127 : 0;
                 }
-            } else k = k == 'a' ? K_F1 : k == 'b' ? K_F2 : k == 'j' ? K_F10 : k >= 'A' && k <= 'Z' ? ALT(k) : 0;
+            } else k = k == 'a' ? K_F1 : k == 'b' ? K_F2 : k == 'c' ? K_F3 : k == 'd' ? K_F4
+                    : k == 'j' ? K_F10 : k >= 'A' && k <= 'Z' ? ALT(k) : 0;
         }
         if (k && on_key(k)) return 1;
     }
@@ -706,22 +893,31 @@ static int keys(void)
 static void message(int type, uint16_t seq, unsigned char *p, unsigned len)
 {
     unsigned n;
+    struct tab *t = &tab[cur];
     switch (type) {
     case 'o':
+        if (len < 6) break;
         core_msg(type, seq, p, len);
         core_open(p[0] | p[1] << 8);
-        cy = cx = want = top = left = 0;
-        waiting = 0;
-        focus_files(0);
-        dirty = p[2]; tabs = p[3];
-        len -= 4;
+        cy = t->cy < total ? t->cy : total - 1;
+        cx = t->cx; want = t->want; top = t->top; left = t->left;
+        if (cy < top || cy >= top + TEXTROWS) top = cy > TEXTROWS / 2 ? cy - TEXTROWS / 2 : 0;
+        waiting = blank = 0;
+        prev = -1;
+        t->dirty = p[2]; tabs = p[3];
+        t->id = loaded = p[4] | p[5] << 8;
+        len -= 6;
         if (len > sizeof(name) - 1) len = sizeof(name) - 1;
-        memcpy(name, p + 4, len);
+        memcpy(name, p + 6, len);
         name[len] = 0;
-        say(opened ? "" : "F1 for help");
+        strncpy(t->name, strrchr(name, '/') ? strrchr(name, '/') + 1 : name, sizeof(t->name) - 1);
+        focus_files(0);
+        find_file();
+        if (!opened) say("F1 for help");
+        else if (!strcmp(status, "Opening...")) say("");
         if (!opened) { fask = 1; core_ask('P', SET_AUTOSAVE | autosave << 8); }
         opened = 1;
-        core_focus(0);
+        core_focus(cy);
         redraw_all();
         break;
     case 'x':
@@ -732,8 +928,14 @@ static void message(int type, uint16_t seq, unsigned char *p, unsigned len)
     case 'm':
         core_msg(type, seq, p, len);
         p[len] = 0;
-        if (p[1]) say((char *)p + 1);   /* auto save says nothing */
-        if (!p[0] && dirty && !core_unsent()) { dirty = 0; stale[0] = 1; }
+        say((char *)p);
+        break;
+    case 'd':                           /* saved, unless there are newer edits on their way */
+        core_msg(type, seq, p, len);
+        n = p[0] | p[1] << 8;
+        if (n == loaded && core_unsent()) break;
+        for (t = tab; t < tab + ntabs; t++) if (t->id == n) t->dirty = 0;
+        redraw_tabs();
         break;
     case 'i':
         core_msg(type, seq, p, len);
@@ -750,13 +952,17 @@ static void message(int type, uint16_t seq, unsigned char *p, unsigned len)
     default:
         core_msg(type, seq, p, len);
     }
-    if (!oqlen) waiting = 0;            /* answered without a file: it could not be opened */
+    if (waiting && (!oqlen || !online)) {       /* answered without a file: it could not be opened */
+        waiting = 0;
+        tab_failed();
+    }
 }
 
 static void lost(void)
 {
     close(sock);
     sock = -1; online = 0;
+    if (waiting) { waiting = 0; tab_failed(); }
     say("Lost the PC. Your last few edits may not have arrived");
 }
 
@@ -869,10 +1075,10 @@ int main(int argc, char **argv)
     signal(SIGHUP, stop);
 
     online = 1;
-    total = 1;
     say("Opening...");
     redraw_all();
     while (!quit) {
+        if ((quit = release_keys())) break;
         draw();
         if (fask && opened && online && !waiting && core_ask('L', ftop)) fask = 0;
         if (sock >= 0 && online && opened && (n = core_batch()))
@@ -884,8 +1090,11 @@ int main(int argc, char **argv)
         if (FD_ISSET(0, &fds)) quit = keys();           /* typing always comes first */
         else if (sock >= 0) {
             receive();
-            if (opened) { if (!waiting) core_focus(cy); }
-            else if (!online) break;            /* turned away */
+            if (opened) {
+                Line *w = core_line(cy);
+                if (w && cx > w->n) cx = w->n;  /* the file changed since we were here */
+                if (!waiting && !blank) core_focus(cy);
+            } else if (!online) break;            /* turned away */
         }
     }
     draw();
