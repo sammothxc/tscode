@@ -4,7 +4,7 @@ A code editor for [ELKS](https://github.com/ghaerr/elks) acting as a companion t
 
 `tscode` runs on the 8088. It draws the screen and applies every edit itself, at once. `tscode-server` runs on the PC, holds the files and works out the syntax colors, which arrive a moment later. That way, typing doesn't wait on the network.
 
-This is an early version. It opens, edits, colors and saves one file at a time. Building and running with F5, a file list, a source control panel for PC-side projects and a terminal are planned.
+This is an early version. Be aware that things may crash or not work as expected.
 
 ## Roadmap
 
@@ -12,12 +12,9 @@ This is an early version. It opens, edits, colors and saves one file at a time. 
 - Search
 - Undo, redo
 - Local file editing (`-l` <file>)
-- Multi-file access
 - File Tabs
 - Compile-on-PC then run-on-local functionality
-- Toggleable panels
-    - File list
-    - Source control
+- Source control panel
 - Dropdown terminal
 - Custom themes
 
@@ -47,10 +44,13 @@ and type the pairing code the PC printed. `tscode -m` starts with shades instead
 | F1 | Help |
 | F10, or Alt-F, E, V, G, R | Menus: arrows move, Enter chooses, Esc closes |
 | Ctrl-S | Save on the PC |
+| Ctrl-B | Go to the file list, showing it if hidden; from the list, hide it |
 | Ctrl-T | Next theme (color, shades, mono) |
 | Ctrl-Q | Quit |
 
 The bottom line shows the project's git branch (`*`: uncommitted changes), messages, the cursor position and the language.
+
+In the file list, Enter opens a file, or opens and closes a folder; Left and Right do that for folders too, and Esc goes back to the text. The letter after a name is git's (`M` changed, `A` added, `?` not tracked) and a square means unsaved edits. You can switch files without saving first.
 
 Unsaved edits stay in the server so you can quit, reboot, or lose the connection and carry on. If the server is stopped it puts them beside the file, as `<file>.unsaved`. If the file changed on the PC meanwhile, saving warns first.
 
