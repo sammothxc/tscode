@@ -6,21 +6,23 @@ A code editor for [ELKS](https://github.com/ghaerr/elks) acting as a companion t
 
 This is an early version. Be aware that things may crash or not work as expected.
 
+> [!WARNING]
+> The server gives whoever connects a shell on your PC. Anyone who has the pairing code can run any command as you, and read, change or delete any of your files, not just the project's. The code and everything else is sent unencrypted, so anyone who can watch your network can pick it up. Use it only on a network you trust, never over the internet. If you do not want the terminal, start the server with `--no-terminal`: then it runs no commands for the client and opens only files inside the project folder.
+
 ## Roadmap
 
 - Selection, copy, paste
 - Search
 - Undo, redo
 - Local file editing (`-l` <file>)
-- Split view
+- Code split view
 - Compile-on-PC then run-on-local functionality
 - Source control panel
-- Dropdown terminal
 - Custom themes
 
 ## Installing
 
-Download or copy `tscode-server` to the project folder on the PC.
+Download or copy `tscode-server` to the project folder on the PC, with `highlight.py` and `terminal.py` beside it.
 
 On the ELKS machine, with networking started:
 
@@ -44,9 +46,11 @@ and type the pairing code the PC printed. `tscode -m` starts with shades instead
 | F1 | Help |
 | F2 | Settings |
 | F3, F4 | Previous, next tab |
-| F10, or Alt-F, E, V, G, R | Menus: arrows move, Enter chooses, Esc closes |
+| F10, or Alt-F, E, V, G, R | Menus: arrows move, Enter chooses, Esc closes; or press an item's highlighted letter |
+| Alt-B, or Ctrl-B | Go to the file list, showing it if hidden; from the list, hide it |
+| Alt-C | Go to the terminal, showing it if hidden; from the terminal, hide it |
+| Alt-T | Back to the text, leaving the panels open |
 | Ctrl-S | Save on the PC, without waiting for auto save |
-| Ctrl-B | Go to the file list, showing it if hidden; from the list, hide it |
 | Ctrl-T | New tab, choose a file for it in the list |
 | Ctrl-W | Close the tab |
 | Ctrl-Q | Quit |
@@ -57,11 +61,13 @@ Auto save writes the file about a second after you stop typing. If the file was 
 
 In the file list, Enter opens a file, or opens and closes a folder; Left and Right do that for folders too, and Esc goes back to the text. The letter after a name is git's (`M` changed, `A` added, `?` not tracked) and a square means unsaved edits. A file opens in a new tab, or in the current one if that is empty; if it already has a tab, that one is shown. Each tab, up to 10, remembers where you were. You can switch or close tabs without saving first.
 
+The terminal is a shell on the PC, in the project folder. While you are in it every key without Alt goes to the program, so Ctrl-C, Ctrl-W, Esc and the function keys do what they do there. It goes on running while the panel is hidden or the connection is down; `exit` ends it. There is no scrolling back: use `less` for long output.
+
 Edits not yet saved stay in the server so you can quit, reboot, or lose the connection and carry on. If the server is stopped it puts them beside the file, as `<file>.unsaved`. If the file changed on the PC meanwhile, saving warns first.
 
 ## Security
 
-The code keeps other people on your network out but nothing is encrypted, the code included. Only files inside the project folder can be opened. After ten wrong codes in a row the server refuses everyone until it is restarted.
+The code keeps other people on your network out but nothing is encrypted, the code included. See the warning at the top about the terminal. The editor itself opens only files inside the project folder. After ten wrong codes in a row the server refuses everyone until it is restarted.
 
 ## Limits
 
