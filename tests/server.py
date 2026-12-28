@@ -9,14 +9,14 @@ def get(p): return open(p, "rb").read()
 put(root + "/secret", b"x"); os.symlink(root + "/secret", proj + "/link"); put(proj + "/bin", b"a\0b")
 put(proj + "/dos.txt", b"one\r\ntwo\r\n"); put(proj + "/a.c", b"int a;\n"); os.chmod(proj + "/a.c", 0o755); put(proj + "/odd", b"\xff\xe9 caf\xe9\r\nx\n")
 class Srv:
-    def __init__(self, port):
-        self.port = port; self.p = subprocess.Popen([top + "/tscode-server", "-b", "127.0.0.1", "-p", str(port), "-c", "123456", proj], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    def __init__(self, port, *more):
+        self.port = port; self.p = subprocess.Popen([top + "/tscode-server", "-b", "127.0.0.1", "-p", str(port), "-c", "123456", *more, proj], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         self.p.stdout.readline(); self.p.stdout.readline()
     def stop(self): self.p.send_signal(signal.SIGINT); return self.p.communicate(timeout=10)[0]
 class C:
     def __init__(self, s, path, code=b"123456"):
         self.s = socket.create_connection(("127.0.0.1", s.port), 15); self.f = self.s.makefile("rb")
-        self.op(b"H", b"\4" + code + b"\0" + path); self.first = self.msg()
+        self.op(b"H", b"\5" + code + b"\0" + path); self.first = self.msg()
     def op(self, k, a=b""): self.s.sendall(bytes([len(a) + 2]) + k + a)
     def msg(self):
         h = self.f.read(2)
@@ -85,5 +85,36 @@ c = C(s, b"auto.txt"); c.op(b"P", b"\0\0"); c.op(b"R", b"\0\0\0\0f"); c.until(b"
 c.op(b"P", b"\0\1"); ok("turning it on saves what is waiting", saved(f, b"fedcba\n"))
 c.op(b"R", b"\0\0\0\0g"); c.until(b"a"); s.stop(); ok("stopping saves, leaving nothing beside it", get(f) == b"gfedcba\n" and not os.path.exists(f + ".unsaved"))
 s = Srv(base + 7); c = C(s, b"auto.txt"); c.op(b"P", b"\1\0"); ok("unknown setting refused", c.until(b"x")[:1] == b"x"); s.stop()
+class T(C):
+    """with the terminal open"""
+    def show(self, rows=8): self.rows = {}; self.op(b"T", bytes([rows]))
+    def type(self, t):
+        for ch in t: self.op(b"K", b"\0" + bytes([ch]))
+    def wait(self, want, t=8):
+        end = time.time() + t
+        while time.time() < end:
+            try: self.f.peek(1)
+            except OSError: break
+            m = self.msg()
+            if m[:1] == b"s":
+                p, line = 4, b""
+                while p < len(m): line += m[p + 2:p + 2 + m[p + 1]]; p += 2 + m[p + 1]
+                self.rows[m[3]] = line.decode("cp437")
+            if m[:1] == b"u":
+                self.at = m[3:]
+                if want(self): self.op(b"U"); return True
+                self.op(b"U")
+        print("     on screen:", self.rows)
+def has(x): return lambda c: any(r in (x, "$ " + x) for r in c.rows.values())     # typing ahead puts output after the prompt
+os.environ.update(SHELL="/bin/sh", PS1="$ ", ENV="", HOME=root)
+s = Srv(base + 9); c = T(s, b"a.c"); c.s.settimeout(8); c.show(); c.wait(has("$")); c.type(b"pwd; echo $((6*7)) $(stty size)\r"); ok("terminal runs commands in the project", c.wait(has("42 8 80")) and has(os.path.realpath(proj))(c))
+c.type(b"sleep 60\r"); time.sleep(.3); c.type(b"\3echo back\r"); ok("Ctrl-C works", c.wait(has("back")))
+c.type(b"ech\x08ho e\x08\x82\r"); ok("backspace and accents", c.wait(has("\u00e9")))
+c.type(b"yes | head -300000; echo done\r"); t = time.time(); ok("a flood of output does not bury the client", c.wait(has("done"), 20) and time.time() - t < 20)
+c.op(b"R", b"\0\0\0\0V"); c.op(b"T", b"\0"); c.type(b"echo hid\"\"den\r"); time.sleep(.3); c.show(); ok("goes on while hidden", c.wait(has("hidden")))
+c.s.close(); time.sleep(.2); c = T(s, b"a.c"); c.show(); ok("and after a reconnect", c.wait(has("hidden")))
+c.type(b"exit\r"); ok("says when the shell ends", c.wait(lambda c: getattr(c, "at", b"\1")[:1] == b"\0")); c.show(); c.type(b"echo again\r"); ok("and starts another", c.wait(has("again")))
+c.type(b"sleep 987\r"); time.sleep(.3); s.stop(); time.sleep(.3); ok("stopping leaves nothing running", subprocess.run(["pgrep", "-f", "^sleep 987$"], stdout=subprocess.DEVNULL).returncode == 1)
+s = Srv(base + 10, "--no-terminal"); c = T(s, b"a.c"); c.show(); c.type(b"touch pwned\r"); m = c.until(b"u"); ok("--no-terminal refuses", m[3] == 0 and b"does not allow" in c.until(b"m")); time.sleep(.3); s.stop(); ok("and runs nothing", not os.path.exists(proj + "/pwned"))
 left = [n for n in os.listdir(proj) if "tscode-" in n]; ok("no temporary files left", not left)
 sys.exit(bad > 0)
