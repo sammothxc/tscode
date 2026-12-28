@@ -16,7 +16,7 @@ class Srv:
 class C:
     def __init__(self, s, path, code=b"123456"):
         self.s = socket.create_connection(("127.0.0.1", s.port), 15); self.f = self.s.makefile("rb")
-        self.op(b"H", b"\2" + code + b"\0" + path); self.first = self.msg()
+        self.op(b"H", b"\3" + code + b"\0" + path); self.first = self.msg()
     def op(self, k, a=b""): self.s.sendall(bytes([len(a) + 2]) + k + a)
     def msg(self):
         h = self.f.read(2)
@@ -68,5 +68,20 @@ c.op(b"S"); ok("marks what git sees as changed", listed(c, lambda r: ("a.c", "M"
 put(proj + "/new.c", b""); ok("notices new files", listed(c, lambda r: ("new.c", "?") in [(x[0], x[3]) for x in r]))
 os.unlink(proj + "/new.c"); c.op(b"E", pick(c, "new.c")); ok("says when a file is gone", b"gone" in c.until(b"m"))
 c.op(b"E", b"\xff\xff"); ok("bad row refused", c.until(b"x")[:1] == b"x"); s.stop()
+def saved(p, d):
+    end = time.time() + 5
+    while time.time() < end and not (os.path.exists(p) and get(p) == d): time.sleep(.05)
+    return os.path.exists(p) and get(p) == d
+f = proj + "/auto.txt"; put(f, b"a\n")
+s = Srv(base + 6); c = C(s, b"auto.txt"); c.op(b"P", b"\0\1")
+c.op(b"R", b"\0\0\0\0b"); c.until(b"a"); ok("not saved while typing", get(f) == b"a\n"); m = c.until(b"m"); ok("auto saves, silently", get(f) == b"ba\n" and m[3:] == b"\0")
+put(f, b"from the PC\n"); c.op(b"R", b"\0\0\0\0c"); m = c.until(b"m"); ok("auto save leaves a changed file alone", m[3] == 1 and b"changed" in m and get(f) == b"from the PC\n")
+c.op(b"S"); c.until(b"m"); ok("Ctrl-S then overwrites it", get(f) == b"cba\n")
+os.unlink(f); c.op(b"R", b"\0\0\0\0d"); m = c.until(b"m"); ok("auto save does not bring back a deleted file", b"gone" in m and not os.path.exists(f)); c.op(b"S"); c.until(b"m"); ok("Ctrl-S does", get(f) == b"dcba\n")
+c.op(b"R", b"\0\0\0\0e"); c.until(b"a"); c.s.close(); ok("auto saves after a disconnect too", saved(f, b"edcba\n"))
+c = C(s, b"auto.txt"); c.op(b"P", b"\0\0"); c.op(b"R", b"\0\0\0\0f"); c.until(b"a"); time.sleep(1.5); ok("auto save can be turned off", get(f) == b"edcba\n")
+c.op(b"P", b"\0\1"); ok("turning it on saves what is waiting", saved(f, b"fedcba\n"))
+c.op(b"R", b"\0\0\0\0g"); c.until(b"a"); s.stop(); ok("stopping saves, leaving nothing beside it", get(f) == b"gfedcba\n" and not os.path.exists(f + ".unsaved"))
+s = Srv(base + 7); c = C(s, b"auto.txt"); c.op(b"P", b"\1\0"); ok("unknown setting refused", c.until(b"x")[:1] == b"x"); s.stop()
 left = [n for n in os.listdir(proj) if "tscode-" in n]; ok("no temporary files left", not left)
 sys.exit(bad > 0)
