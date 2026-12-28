@@ -16,7 +16,7 @@ class Srv:
 class C:
     def __init__(self, s, path, code=b"123456"):
         self.s = socket.create_connection(("127.0.0.1", s.port), 15); self.f = self.s.makefile("rb")
-        self.op(b"H", b"\1" + code + b"\0" + path); self.first = self.msg()
+        self.op(b"H", b"\2" + code + b"\0" + path); self.first = self.msg()
     def op(self, k, a=b""): self.s.sendall(bytes([len(a) + 2]) + k + a)
     def msg(self):
         h = self.f.read(2)
@@ -46,5 +46,27 @@ s = Srv(base + 3); c = C(s, b"a.c"); ok("names the language", c.until(b"i")[3:] 
 git("init", "-q", "-b", "trunk"); git("add", "-A"); git("commit", "-q", "-m", "x")
 s = Srv(base + 4); c = C(s, b"a.c"); c.until(b"i"); ok("shows the branch", c.until(b"i")[3:] == b"trunk\0C")
 c.op(b"R", b"\0\0\0\0Q"); c.op(b"S"); ok("marks uncommitted changes after a save", c.until(b"i")[3:] == b"trunk*\0C"); s.stop()
+def rows(m):
+    p, out = 7, []
+    while p < len(m): i, f, k, n = struct.unpack("<HBBB", m[p:p + 5]); out.append((m[p + 5:p + 5 + n].decode(), i, f, chr(k))); p += 5 + n
+    return out
+def pick(c, name): return struct.pack("<H", [r[1] for r in c.rows if r[0] == name][0])
+def listed(c, want, n=30):
+    for _ in range(n):
+        c.rows = rows(c.until(b"l"))
+        if want(c.rows): return True
+os.makedirs(proj + "/sub/deep"); put(proj + "/sub/in.py", b"x = 1\n"); put(proj + "/sub/deep/d", b"d\n"); os.symlink(root, proj + "/up"); git("add", "-A"); git("commit", "-q", "-m", "y")
+s = Srv(base + 5); c = C(s, b"a.c"); c.op(b"L", b"\0\0"); c.rows = rows(c.until(b"l")); n = [r[0] for r in c.rows]
+ok("lists folders first, without .git", n[0] == "sub" and c.rows[0][2] == 8 and ".git" not in n and "a.c" in n)
+ok("marks the open file", [r[0] for r in c.rows if r[2] & 32] == ["a.c"])
+c.op(b"E", pick(c, "sub")); ok("opens a folder", listed(c, lambda r: [x[0] for x in r[:3]] == ["sub", "deep", "in.py"] and r[0][2] == 24 and r[2][2] == 1))
+c.op(b"R", b"\0\0\0\0U"); ok("marks unsaved edits", listed(c, lambda r: ("a.c", "\xfe") in [(x[0], x[3]) for x in r]))
+for bad_one in ("link", "up", "bin"): c.op(b"E", pick(c, bad_one)); m = c.until(b"m"); ok(f"list refuses {bad_one}", b"outside" in m or b"folder" in m or b"binary" in m)
+c.op(b"E", pick(c, "in.py")); m = c.until(b"o"); ok("opens a file from the list", m[7:] == b"sub/in.py" and m[1:3] == struct.pack("<H", c_seq := 7)); ok("with its language", c.until(b"i").endswith(b"\0Python"))
+c.op(b"E", pick(c, "a.c")); m = c.until(b"o"); ok("unsaved edits are there on coming back", m[5] == 1); c.op(b"G", b"\0\0\1"); ok("with their text", b"U" == c.until(b"t")[7:8])
+c.op(b"S"); ok("marks what git sees as changed", listed(c, lambda r: ("a.c", "M") in [(x[0], x[3]) for x in r]))
+put(proj + "/new.c", b""); ok("notices new files", listed(c, lambda r: ("new.c", "?") in [(x[0], x[3]) for x in r]))
+os.unlink(proj + "/new.c"); c.op(b"E", pick(c, "new.c")); ok("says when a file is gone", b"gone" in c.until(b"m"))
+c.op(b"E", b"\xff\xff"); ok("bad row refused", c.until(b"x")[:1] == b"x"); s.stop()
 left = [n for n in os.listdir(proj) if "tscode-" in n]; ok("no temporary files left", not left)
 sys.exit(bad > 0)

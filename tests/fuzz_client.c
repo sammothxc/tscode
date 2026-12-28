@@ -10,7 +10,7 @@
 #include <arpa/inet.h>
 #include "../core.h"
 #define M 4000
-static char *T[M]; static int N; static int fd; static unsigned char ib[4096]; static int in, opened, saved, settled;
+static char *T[M]; static int N; static int fd; static unsigned char ib[4096]; static int in, opened, saved, settled, idthis, idother;
 void ui_lines(unsigned a, unsigned b) { (void)a; (void)b; }
 static void die(const char *m) { printf("FAIL %s\n", m); exit(1); }
 static void check(int all)
@@ -31,12 +31,27 @@ static void pump(int ms)
         in += r;
         while (in - at >= 2) { int len = ib[at] | ib[at+1] << 8; if (in - at < len + 2) break;
             unsigned char *b = ib + at + 2;
-            if (b[0] == 'o') { core_open(b[3] | b[4] << 8); opened = 1; }
+            if (b[0] == 'o') { core_msg('o', b[1] | b[2] << 8, b + 3, len - 3); core_open(b[3] | b[4] << 8); opened = 1; }
+            else if (b[0] == 'l') { unsigned char *q = b + 7; core_msg('l', b[1] | b[2] << 8, b + 3, len - 3);
+                for (; q < b + len; q += 5 + q[4]) { int id = q[0] | q[1] << 8; if (q[5] == 'o') idother = id; else idthis = id; } }
             else if (b[0] == 'x') { printf("%.*s\n", len - 3, b + 3); exit(1); }
             else { settled = b[0] == 'a'; core_msg(b[0], b[1] | b[2] << 8, b + 3, len - 3); if (b[0] == 'm' && !memcmp(b + 4, "Saved", 5)) saved = 1; }
             at += len + 2; }
         memmove(ib, ib + at, in -= at);
     }
+}
+/* away and back with edits still queued. Like tscode, queue nothing until the answer */
+static void visit(void)
+{
+    int id[2] = { idother, idthis }, k, i;
+    for (k = 0; k < 2; k++) {
+        while (!core_ask('E', id[k])) pump(20);
+        opened = 0;
+        for (i = 0; !opened; i++) { pump(50); if (i > 400) die("no answer to E"); }
+        if (oqlen) die("queue not empty after a switch");
+        if (!k) { if (total != 91) die("wrong file"); for (i = rand() % 3; i; i--) { core_focus(rand() % 91); pump(1); } }
+    }
+    check(0);
 }
 static const char *W[] = {"int ", "x", "/*", "*/", "\"", "return ", "42", " ", "f(", ");", "//", "#if", "\t", "'"};
 int main(int c, char **v)
@@ -47,13 +62,15 @@ int main(int c, char **v)
     f = fopen(v[5], "r"); while (fgets(line, sizeof line, f)) { line[strcspn(line, "\n")] = 0; T[N++] = strdup(line); } T[N++] = strdup(""); fclose(f);
     fd = socket(AF_INET, SOCK_STREAM, 0); memset(&a, 0, sizeof a); a.sin_family = AF_INET; a.sin_port = htons(atoi(v[3])); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (connect(fd, (void *)&a, sizeof a)) die("connect");
-    n = sprintf(hello + 3, "123456") + 3; hello[1] = 'H'; hello[2] = 1; hello[n++] = 0; n += sprintf(hello + n, "%s", v[4]); hello[0] = n; if (write(fd, hello, n) != n) die("hello");
+    n = sprintf(hello + 3, "123456") + 3; hello[1] = 'H'; hello[2] = 2; hello[n++] = 0; n += sprintf(hello + n, "%s", v[4]); hello[0] = n; if (write(fd, hello, n) != n) die("hello");
     while (!opened) pump(1000);
+    core_ask('L', 0); while (!idother || !idthis) pump(1000);
     for (i = 0; i < steps; i++) {
         int r = rand() % 100, l, col, L; Line *w;
         if (rand() % 300 == 0) cur = rand() % N; else if (rand() % 6 == 0) cur += rand() % 7 - 3;
         if (cur < 0) cur = 0;
         if (cur >= N) cur = N - 1;
+        if (rand() % 1500 == 0) visit();
         core_focus(cur); l = cur; w = core_line(l);
         if (rand() % 4 == 0) pump(rand() % 20 == 0 ? 3 : 0);
         if (!w || !(w = core_line(l))) { pump(1); continue; }

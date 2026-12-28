@@ -13,11 +13,12 @@ subprocess.check_call(["cc", "-g", "-O1", "-Wall", "-fsanitize=address,undefined
 src = open(top + "/core.c").read().rstrip("\n").replace("\t", "    ").split("\n")
 
 def one(seed):
-    rnd = random.Random(seed); name = f"s{seed}.c"; start = f"{tmp}/start{seed}"
+    rnd = random.Random(seed); name = f"s{seed}.c"; start = f"{tmp}/start{seed}"; proj = f"{tmp}/p{seed}"; os.mkdir(proj)
     text = "\n".join((src * 4)[:rnd.choice([1, 30, 400, 1000])]) + "\n"
-    for p in (start, f"{tmp}/{name}"): open(p, "w").write(text)
+    for p in (start, f"{proj}/{name}"): open(p, "w").write(text)
+    open(proj + "/other", "w").write("other\n" * 90)
     port = 20000 + os.getpid() % 20000 + seed
-    srv = subprocess.Popen([top + "/tscode-server", "-b", "127.0.0.1", "-p", str(port), "-c", "123456", tmp], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    srv = subprocess.Popen([top + "/tscode-server", "-b", "127.0.0.1", "-p", str(port), "-c", "123456", proj], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     srv.stdout.readline(); srv.stdout.readline()
     try:
         r = subprocess.run([exe, str(seed), steps, str(port), name, start, f"{tmp}/col{seed}", f"{tmp}/want{seed}"], capture_output=True, text=True, timeout=100)
@@ -25,7 +26,8 @@ def one(seed):
         srv.terminate()
     log = srv.stdout.read()
     if r.returncode: return f"seed {seed}: {r.stdout} {r.stderr[-1500:]} server: {log[-1500:]}"
-    got = open(f"{tmp}/{name}").read()
+    got = open(f"{proj}/{name}").read()
+    if open(proj + "/other").read() != "other\n" * 90: return f"seed {seed}: FAIL edits went to the wrong file"
     if got != open(f"{tmp}/want{seed}").read(): return f"seed {seed}: FAIL saved file differs"
     state, want = "", []
     for l in got.split("\n"):
