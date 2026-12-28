@@ -35,7 +35,7 @@ static void pump(int ms)
             else if (b[0] == 'l') { unsigned char *q = b + 7; core_msg('l', b[1] | b[2] << 8, b + 3, len - 3);
                 for (; q < b + len; q += 5 + q[4]) { int id = q[0] | q[1] << 8; if (q[5] == 'o') idother = id; else idthis = id; } }
             else if (b[0] == 'x') { printf("%.*s\n", len - 3, b + 3); exit(1); }
-            else { settled = b[0] == 'a'; core_msg(b[0], b[1] | b[2] << 8, b + 3, len - 3); if (b[0] == 'm' && !memcmp(b + 4, "Saved", 5)) saved = 1; }
+            else { settled = b[0] == 'a'; core_msg(b[0], b[1] | b[2] << 8, b + 3, len - 3); if (b[0] == 'm' && !memcmp(b + 3, "Saved", 5)) saved = 1; }
             at += len + 2; }
         memmove(ib, ib + at, in -= at);
     }
@@ -62,7 +62,7 @@ int main(int c, char **v)
     f = fopen(v[5], "r"); while (fgets(line, sizeof line, f)) { line[strcspn(line, "\n")] = 0; T[N++] = strdup(line); } T[N++] = strdup(""); fclose(f);
     fd = socket(AF_INET, SOCK_STREAM, 0); memset(&a, 0, sizeof a); a.sin_family = AF_INET; a.sin_port = htons(atoi(v[3])); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (connect(fd, (void *)&a, sizeof a)) die("connect");
-    n = sprintf(hello + 3, "123456") + 3; hello[1] = 'H'; hello[2] = 3; hello[n++] = 0; n += sprintf(hello + n, "%s", v[4]); hello[0] = n; if (write(fd, hello, n) != n) die("hello");
+    n = sprintf(hello + 3, "123456") + 3; hello[1] = 'H'; hello[2] = 4; hello[n++] = 0; n += sprintf(hello + n, "%s", v[4]); hello[0] = n; if (write(fd, hello, n) != n) die("hello");
     while (!opened) pump(1000);
     core_ask('P', 1 << 8); core_ask('L', 0); while (!idother || !idthis) pump(1000);
     for (i = 0; i < steps; i++) {
