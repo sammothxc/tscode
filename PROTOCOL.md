@@ -24,16 +24,17 @@ One TCP connection on port 8088. Numbers are little-endian. Lines and columns co
 
 | Type | Payload | |
 |---|---|---|
-| `o` | lines(2) unsaved(1) tabs(1) name | the file is open |
+| `o` | lines(2) unsaved(1) tabs(1) id(2) name | the file is open; tabs is 1 if it is indented with them |
 | `x` | text | refused |
 | `t` | line(2) cut(1) n(1) text(n) colors | a line |
 | `c` | line(2) colors | new colors for a line |
-| `m` | unsaved(1) text | show this in the status bar; without text (after an auto save) only unsaved matters |
+| `m` | text | show this in the status bar |
+| `d` | id(2) | this file has been saved, also when it is not the one open now |
 | `i` | branch 0 language | for the status bar: sent on opening and when the branch changes. The branch ends in `*` with uncommitted changes and is empty without git |
 | `l` | rows(2) first(2), then for up to 22 rows: id(2) flags(1) mark(1) n(1) name(n) | the file list; rows counts all of it |
 | `a` | | nothing but seq |
 
-In the file list, flags are the depth in the low 3 bits, then 8 for a folder, 16 for one showing its files and 32 for the file being edited. mark is git's letter for the change, 254 for unsaved edits, or a space. An id means the same path for the whole connection, so a row chosen while the list is changing is still the right one.
+In the file list, flags are the depth in the low 3 bits, then 8 for a folder and 16 for one showing its files. mark is git's letter for the change, 254 for unsaved edits, or a space. An id means the same path for the whole connection, so a row chosen while the list is changing is still the right one.
 
 colors are one byte per run; class in the top 3 bits, length minus 1 in the rest. Whatever the runs do not cover is plain text. The classes are text, keyword, string, comment, number, preprocessor, function, type.
 
@@ -44,6 +45,8 @@ The client applies an edit to its own lines first, then queues the frame, and se
 So a message from the server can be about a file that is some edits behind. The client drops confirmed frames from its queue; what is left is exactly what the server hadn't seen. It walks those frames to move the message's line number past their splits and joins. If one of them changed the line itself, it ignores the
 message as the server will send that line's colors again once it handles the edit.
 
-Opening another file goes through the same queue, after any edits to the old one. The client then queues nothing, and ignores typing, until the server has confirmed the `E`. By then either `o` has come or the file could not be opened, so no line number can be taken for one in the wrong file.
+Opening another file goes through the same queue, after any edits to the old one. The client then queues nothing, and holds back what is typed, until the server has confirmed the `E`. By then either `o` has come or the file could not be opened, so no line number can be taken for one in the wrong file.
+
+Tabs are the client's own business: it keeps an id and a cursor position for each, and sends `E` to come back to one. The server keeps every file opened, with its unsaved edits, closed or not.
 
 The client holds up to 200 lines around the cursor and asks for more as it moves. The server remembers which lines it sent and what colors they had and sends only the differences.
