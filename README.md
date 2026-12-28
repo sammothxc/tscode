@@ -13,6 +13,7 @@ This is an early version. Be aware that things may crash or not work as expected
 - Undo, redo
 - Local file editing (`-l` <file>)
 - File Tabs
+- Split view
 - Compile-on-PC then run-on-local functionality
 - Source control panel
 - Dropdown terminal
