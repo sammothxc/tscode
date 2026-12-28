@@ -15,6 +15,9 @@ One TCP connection on port 8088. Numbers are little-endian. Lines and columns co
 | `G` | line(2) count(1) | send me these lines |
 | `S` | | save |
 | `P` | 0 on(1) | auto save, 0 or 1; off until the client says. The first byte is for settings to come |
+| `T` | rows(1) | show the terminal, this many rows of 80 columns, starting a shell if there is none; 0 hides it |
+| `K` | special(1) character(1) | a key for the terminal: a character (code page 437) with special 0, or special 1 to 21 for up, down, left, right, home, end, page up, page down, insert, F1 to F12 |
+| `U` | | the terminal's last `u` is on screen; ready for more |
 | `L` | row(2) | send me the file list from this row on, and again when it changes |
 | `E` | id(2) | enter this row of the list: open the file, answered by `o` or `m`, or open or close the folder |
 
@@ -31,6 +34,8 @@ One TCP connection on port 8088. Numbers are little-endian. Lines and columns co
 | `m` | text | show this in the status bar |
 | `d` | id(2) | this file has been saved, also when it is not the one open now |
 | `i` | branch 0 language | for the status bar: sent on opening and when the branch changes. The branch ends in `*` with uncommitted changes and is empty without git |
+| `s` | row(1), then runs of attribute(1) n(1) characters(n) | a row of the terminal, in the PC screen's own attributes and code page; what the runs do not cover is blank |
+| `u` | running(1) row(1) column(1) | the terminal's rows are all sent and its cursor is here; running is 0 when there is no shell (any more) |
 | `l` | rows(2) first(2), then for up to 22 rows: id(2) flags(1) mark(1) n(1) name(n) | the file list; rows counts all of it |
 | `a` | | nothing but seq |
 
@@ -48,5 +53,7 @@ message as the server will send that line's colors again once it handles the edi
 Opening another file goes through the same queue, after any edits to the old one. The client then queues nothing, and holds back what is typed, until the server has confirmed the `E`. By then either `o` has come or the file could not be opened, so no line number can be taken for one in the wrong file.
 
 Tabs are the client's own business: it keeps an id and a cursor position for each, and sends `E` to come back to one. The server keeps every file opened, with its unsaved edits, closed or not.
+
+The server works out the terminal's screen and sends the rows that changed, then nothing more about it until the client answers with `U`. However much a program prints, the client only gets as many screens as it can draw.
 
 The client holds up to 200 lines around the cursor and asks for more as it moves. The server remembers which lines it sent and what colors they had and sends only the differences.
