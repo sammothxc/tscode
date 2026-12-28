@@ -17,9 +17,10 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import highlight  # noqa: E402
+import terminal  # noqa: E402
 
 print = functools.partial(print, flush=True)
-VERSION = 4
+VERSION = 5
 LMAX = 250              # longest line the client can edit
 NEAR = 250              # lines this far from the last request are forgotten
 MAX_LINES = 32000
@@ -29,6 +30,7 @@ MAX_LIST = 5000
 UNSAVED = 0xFE          # the client's square mark
 
 AUTOSAVE_AFTER = 1.0    # seconds without typing
+TERM_EVERY = 0.03       # seconds to gather what the terminal prints
 
 
 async def git(folder, *args):
@@ -156,6 +158,7 @@ class Session:
     def __init__(self, server, reader, writer):
         self.server, self.r, self.w = server, reader, writer
         self.seq = 0
+        self.out = bytearray()
         self.doc = None
         self.have = []          # colors the client has for each line; None if not loaded
         self.warned = False
@@ -166,10 +169,22 @@ class Session:
         self.listed = None      # what it was last sent
         self.ids, self.paths = {}, []   # the numbers it knows paths by
         self.opened = {}        # doc -> the numbers it was opened by
+        self.term_rows = 0      # height of the client's terminal panel, 0 when hidden
+        self.term_shown = {}    # what is on it
+        self.term_busy = False  # the client has not drawn the last change yet
+        self.term_timer = None
 
     def send(self, kind, payload=b""):
         body = kind.encode() + struct.pack("<H", self.seq & 0xFFFF) + payload
-        self.w.write(struct.pack("<H", len(body)) + body)
+        if not self.out:
+            asyncio.get_running_loop().call_soon(self.flush)
+        self.out += struct.pack("<H", len(body)) + body
+
+    def flush(self):
+        """send it all together: a packet for each line is too many at once for an 8-bit network card"""
+        if self.out and not self.w.is_closing():
+            self.w.write(bytes(self.out))
+        self.out.clear()
 
     def message(self, text):
         self.send("m", text.encode("ascii", "replace")[:76])
@@ -257,9 +272,57 @@ class Session:
         except (OSError, ValueError) as e:
             self.message(str(getattr(e, "strerror", None) or e))
 
+    def show_terminal(self, rows):
+        self.term_rows, self.term_shown, self.term_busy = min(rows, 22), {}, False
+        if not rows:
+            return
+        try:
+            if not self.server.term:
+                raise ValueError("The PC does not allow a terminal (--no-terminal)")
+            self.server.term.show(self.term_rows)
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            self.term_rows = 0
+            self.send("u", b"\0\0\0")
+            self.message(str(getattr(e, "strerror", None) or e))
+            return
+        self.term_changed()
+
+    def term_changed(self):
+        if self.term_rows and not self.term_busy and not self.term_timer:
+            self.term_timer = asyncio.get_running_loop().call_later(TERM_EVERY, self.term_update)
+
+    def term_update(self):
+        """send the rows that are different, then wait for the client: it may be much slower than we are"""
+        self.term_timer = None
+        if not self.term_rows or self.term_busy or self.server.current is not self:
+            return
+        term, before = self.server.term, dict(self.term_shown)
+        for y in range(term.screen.rows):
+            row = term.screen.packed(y)
+            if self.term_shown.get(y) != row:
+                self.send("s", bytes([y]) + row)
+                self.term_shown[y] = row
+        self.term_shown["cursor"] = bytes((term.running(), term.screen.y, term.screen.x))
+        if self.term_shown != before:
+            self.send("u", self.term_shown["cursor"])
+            self.term_busy = True
+        if not term.running():
+            self.term_rows = 0
+
     def op(self, kind, a):
         doc, lines, have = self.doc, self.doc.lines, self.have
         self.seq += 1
+        if kind == "T":
+            self.show_terminal(a[0])
+            return
+        if kind == "K":
+            if self.server.term and self.server.term.running():
+                self.server.term.key(a[0], a[1])
+            return
+        if kind == "U":
+            self.term_busy = False
+            self.term_changed()
+            return
         if kind == "L":
             self.top, self.listed = a[0] | a[1] << 8, None
             self.list()
@@ -376,17 +439,23 @@ class Session:
                 self.op(*await self.frame())
             self.refresh()
             self.send("a")
+            self.flush()
             await self.w.drain()
 
 
 class Server:
-    def __init__(self, root, code):
+    def __init__(self, root, code, term=True):
         self.root, self.code = os.path.realpath(root), code.encode()
         self.docs = {}          # kept between connections, so nothing typed is lost
         self.expanded = set()   # folders open in the file list, each ending in /
         self.current = None
         self.failures = 0
         self.auto = False       # auto save; the client says
+        self.term = terminal.Terminal(self.root, asyncio.get_running_loop(), self.term_changed) if term else None
+
+    def term_changed(self):
+        if self.current:
+            self.current.term_changed()
 
     def edited(self, doc):
         """auto save it once the typing stops"""
@@ -479,6 +548,7 @@ class Server:
         print(time.strftime("%H:%M:%S"), who, "connected")
         try:
             await s.run()
+            s.flush()
             await writer.drain()
         except (asyncio.IncompleteReadError, asyncio.TimeoutError, ConnectionError):
             pass
@@ -488,6 +558,7 @@ class Server:
         finally:
             if self.current is s:
                 self.current = None
+            s.flush()
             writer.close()
             print(time.strftime("%H:%M:%S"), who, "disconnected")
 
@@ -498,18 +569,24 @@ async def main():
     ap.add_argument("-p", "--port", type=int, default=8088)
     ap.add_argument("-b", "--bind", default="0.0.0.0", help="address to listen on")
     ap.add_argument("-c", "--code", help="pairing code (default: a new random one)")
+    ap.add_argument("--no-terminal", action="store_true", help="do not let the client run commands on this PC")
     o = ap.parse_args()
     if not os.path.isdir(o.folder):
         ap.error(f"{o.folder} is not a folder")
     code = o.code or f"{secrets.randbelow(10**6):06d}"
-    server = Server(o.folder, code)
+    server = Server(o.folder, code, not o.no_terminal)
     srv = await asyncio.start_server(server.client, o.bind, o.port)
     stop = asyncio.Event()
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         asyncio.get_running_loop().add_signal_handler(sig, stop.set)
     print(f"tscode-server: {server.root} on port {o.port}\nPairing code: {code}")
+    if server.term:
+        print("WARNING: whoever has the code can run any command here as you, and it is sent unencrypted.\n"
+              "Use this only on a network you trust, or start it with --no-terminal.")
     await stop.wait()
     srv.close()
+    if server.term:
+        server.term.close()
     for doc in server.docs.values():
         if not server.autosave(doc):
             doc.keep()

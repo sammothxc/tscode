@@ -13,6 +13,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <ctype.h>
 #include <signal.h>
 #include <termios.h>
 #include <sys/ioctl.h>
@@ -23,34 +24,38 @@
 #include <arpa/inet.h>
 #include "core.h"
 
-#define VERSION  4
+#define VERSION  5
 #define PORT     8088
 #define COLS     80
 #define ROWS     25
 #define TOP      2              /* first text row, under the tabs */
-#define TEXTROWS (ROWS - TOP - 1)
+#define TERMROWS 8              /* of the terminal, without its heading */
+#define BOTTOM   (ROWS - 1 - termh)     /* the terminal's heading, or the status bar */
+#define TEXTROWS (BOTTOM - TOP)
 #define GUTTER   6
 #define TEXTCOLS (COLS - GUTTER - panel)
 #define PANEL    22             /* width of the file list with its border */
 #define FTOP     2              /* its first row, under the heading */
-#define FROWS    (ROWS - FTOP - 1)
+#define FROWS    (BOTTOM - FTOP)
+#define FMAX     (ROWS - 1 - FTOP)
 #define TABW     4
 
 #define MK_FP(s, o) ((void __far *)((unsigned long)(s) << 16 | (unsigned)(o)))
 #define BIOS(o)     (*(volatile unsigned char __far *)MK_FP(0x40, o))
 
-enum { K_UP = 256, K_DOWN, K_LEFT, K_RIGHT, K_HOME, K_END, K_PGUP, K_PGDN, K_INS, K_F1, K_F2, K_F3, K_F4, K_F10 };
+enum { K_UP = 256, K_DOWN, K_LEFT, K_RIGHT, K_HOME, K_END, K_PGUP, K_PGDN, K_INS,
+       K_F1, K_F2, K_F3, K_F4, K_F10 = K_F1 + 9, K_F12 = K_F1 + 11 };
 #define CTRL(c) ((c) & 31)
 #define ALT(c)  (512 + (c))
 #define ESC     27
 
 /* ---- themes: attributes for the 8 color classes, then the frame ---- */
-enum { S_BAR = 8, S_SEL, S_NUM, S_CURNUM, S_STATUS, S_BOX, S_COUNT };
+enum { S_BAR = 8, S_SEL, S_NUM, S_CURNUM, S_STATUS, S_BOX, S_HOT, S_COUNT };
 static const unsigned char themes[3][S_COUNT] = {
-    /* text key  str  com  num  pre  func type  bar  sel   num  cur  stat box */
-    { 0x07,0x09,0x06,0x02,0x0A,0x0D,0x0E,0x0B, 0x70,0x0F,0x08,0x0F,0x1F,0x30 },   /* color */
-    { 0x07,0x0F,0x07,0x08,0x07,0x0F,0x07,0x0F, 0x70,0x0F,0x08,0x0F,0x70,0x70 },   /* shades */
-    { 0x07,0x0F,0x07,0x07,0x07,0x0F,0x07,0x01, 0x70,0x0F,0x07,0x0F,0x70,0x70 },   /* MDA: 1 is underlined */
+    /* text key  str  com  num  pre  func type  bar  sel   num  cur  stat box  hot */
+    { 0x07,0x09,0x06,0x02,0x0A,0x0D,0x0E,0x0B, 0x70,0x0F,0x08,0x0F,0x1F,0x30, 0x74 },   /* color */
+    { 0x07,0x0F,0x07,0x08,0x07,0x0F,0x07,0x0F, 0x70,0x0F,0x08,0x0F,0x70,0x70, 0x7F },   /* shades */
+    { 0x07,0x0F,0x07,0x07,0x07,0x0F,0x07,0x01, 0x70,0x0F,0x07,0x0F,0x70,0x70, 0x78 },   /* MDA: 1 is underlined */
 };
 static const char *const theme_names[3] = { "Color", "Shades", "Mono" };
 static const unsigned char *th;
@@ -89,25 +94,34 @@ static unsigned inlen;
 #define FD_DEPTH 7
 #define FD_DIR   8
 #define FD_OPEN  16             /* a folder showing its files */
-static struct { unsigned id; unsigned char flags, mark; char name[21]; } files[FROWS];
+static struct { unsigned id; unsigned char flags, mark; char name[21]; } files[FMAX];
 static unsigned ftop, fsel, ftotal;
 static int panel = PANEL;       /* its width, 0 when hidden */
 static int infiles, fask;       /* keys go to the list; it needs asking for */
 
+/* ---- terminal: the PC runs it and sends finished rows ---- */
+static unsigned tscreen[TERMROWS][COLS];        /* attribute << 8 | character */
+static unsigned char tstale[TERMROWS + 1];      /* the heading, then the rows */
+static int termh;               /* the panel's height, 0 when hidden */
+static int interm, tack;        /* keys go to it; the PC waits to hear that we have drawn it */
+static int trow, tcol;          /* its cursor */
+
 /* ---- menus: choosing an item is the same as pressing its key ---- */
 #define MENUS    5
 #define MENUW    20             /* width of an open menu */
-#define MENUROWS 5              /* most items in one */
+#define MENUROWS 6              /* most items in one */
 static const struct menu {
     const char *title;
     unsigned char x, n;         /* screen column, items */
-    struct { const char *text; int key; } item[MENUROWS];
+    struct { const char *text; int key; char hot; } item[MENUROWS];  /* hot: the letter that picks it */
 } menus[MENUS] = {
-    { " File ",  0, 5, { { " New tab        ^T", CTRL('T') }, { " Save           ^S", CTRL('S') },
-                      { " Close tab      ^W", CTRL('W') }, { " Settings       F2", K_F2 }, { " Quit           ^Q", CTRL('Q') } } },
+    { " File ",  0, 5, { { " New tab        ^T", CTRL('T'), 'N' }, { " Close tab      ^W", CTRL('W'), 'C' },
+                      { " Save           ^S", CTRL('S'), 'S' }, { " Settings       F2", K_F2, 'e' },
+                      { " Quit           ^Q", CTRL('Q'), 'Q' } } },
     { " Edit ",  6, 0 },
-    { " View ", 12, 4, { { " File list      ^B", CTRL('B') }, { " Next tab       F4", K_F4 },
-                      { " Previous tab   F3", K_F3 }, { " Help           F1", K_F1 } } },
+    { " View ", 12, 6, { { " File list   Alt-B", ALT('B'), 'F' }, { " Terminal    Alt-C", ALT('C'), 'T' },
+                      { " Text        Alt-T", ALT('T'), 'x' }, { " Next tab       F4", K_F4, 'N' },
+                      { " Previous tab   F3", K_F3, 'P' }, { " Help           F1", K_F1, 'H' } } },
     { " Git ",  18, 0 },
     { " Run ",  23, 0 },
 };
@@ -150,7 +164,7 @@ void ui_lines(unsigned from, unsigned to)
 
 static void redraw_text(void) { memset(stale + TOP, 1, TEXTROWS); }
 static void redraw_tabs(void) { stale[0] = stale[1] = 1; }
-static void redraw_all(void) { memset(stale, 1, ROWS); memset(fstale, 1, ROWS); }
+static void redraw_all(void) { memset(stale, 1, ROWS); memset(fstale, 1, ROWS); memset(tstale, 1, sizeof(tstale)); }
 
 static void say(const char *s)
 {
@@ -258,7 +272,10 @@ static void draw_bar(void)
     const char *s = name;
     put_text(0, 0, "", COLS, th[S_BAR]);
     for (i = 0; i < MENUS; i++)
+    {
         put_text(0, menus[i].x, menus[i].title, strlen(menus[i].title), th[i == menu ? S_SEL : S_BAR]);
+        if (i != menu) put_text(0, menus[i].x + 1, menus[i].title + 1, 1, th[S_HOT]);
+    }
     if (n > room) { s += n - room; n = room; }          /* the end of a path says more */
     put_text(0, COLS - 1 - n, s, n, th[S_BAR]);
     if (n && tab[cur].dirty) put_text(0, COLS - 3 - n, "\376", 1, th[S_BAR]);
@@ -290,8 +307,32 @@ static void draw_menu(void)
     const struct menu *m = &menus[menu];
     int i;
     if (!m->n) put_text(1, m->x, " Nothing here yet", MENUW, th[S_BAR]);
-    for (i = 0; i < m->n; i++)
-        put_text(1 + i, m->x, m->item[i].text, MENUW, th[i == sel ? S_SEL : S_BAR]);
+    for (i = 0; i < m->n; i++) {
+        const char *s = m->item[i].text;
+        int at = strchr(s, m->item[i].hot) - s;
+        put_text(1 + i, m->x, s, MENUW, th[i == sel ? S_SEL : S_BAR]);
+        if (i != sel) put_text(1 + i, m->x + at, s + at, 1, th[S_HOT]);
+    }
+}
+
+static void draw_term(int i)
+{
+    int row = BOTTOM + i, x, a;
+    unsigned __far *v = video + row * COLS;
+    if (!i) {
+        a = th[interm ? S_CURNUM : S_NUM];
+        put_text(row, 0, " TERMINAL ", 10, a);
+        for (v += 10, x = 10; x < COLS; x++) *v++ = (unsigned)th[S_NUM] << 8 | 0xC4;
+        return;
+    }
+    for (x = 0; x < COLS; x++) {
+        unsigned c = tscreen[i - 1][x];
+        if (theme) {                    /* no colors: keep only bright and reverse */
+            a = c >> 8;
+            c = (c & 0xFF) | (a & 0x70 ? 0x7000 : a & 8 ? 0x0F00 : 0x0700);
+        }
+        *v++ = c;
+    }
 }
 
 static void draw_help(void)
@@ -300,7 +341,9 @@ static void draw_help(void)
         "  tscode - Text Studio Code",
         "",
         "  F10      Menus (or Alt and the first letter)",
-        "  Ctrl-B   File list: go to it, or hide it",
+        "  Alt-B    File list: go to it, or hide it",
+        "  Alt-C    Terminal: go to it, or hide it",
+        "  Alt-T    Back to the text",
         "  Ctrl-T   New tab",
         "  Ctrl-W   Close the tab",
         "  F3 F4    Previous and next tab",
@@ -312,7 +355,7 @@ static void draw_help(void)
         "  Press any key",
     };
     int i;
-    for (i = 0; i < 13; i++) put_text(7 + i, 16, text[i], 48, th[S_BOX]);
+    for (i = 0; i < 15; i++) put_text(5 + i, 16, text[i], 48, th[S_BOX]);
 }
 
 static void draw_settings(void)
@@ -338,11 +381,13 @@ static void draw(void)
 
     if (stale[0]) draw_bar();
     if (stale[1]) draw_tabs();
-    for (r = 1; r < ROWS - 1; r++) {
+    for (r = 1; r < BOTTOM; r++) {
         if (panel && fstale[r]) draw_file(r);
         if (r >= TOP && stale[r]) draw_line(r);
     }
+    if (termh) for (r = 0; r <= TERMROWS; r++) if (tstale[r]) draw_term(r);
     if (stale[ROWS - 1]) draw_status();
+    memset(tstale, 0, sizeof(tstale));
     memset(stale, 0, ROWS);
     memset(fstale, 0, ROWS);
     if (help) draw_help();
@@ -353,6 +398,7 @@ static void draw(void)
     x = panel + GUTTER + (w ? vcol(w, cx) - left : 0);
     y = TOP + cy - top;
     if (infiles) { x = 1; y = FTOP + fsel - ftop; }
+    if (interm) { x = tcol; y = BOTTOM + 1 + trow; }
     if (setting >= 0) { x = SETCOL + 1; y = SETROW + setting; }
     if (menu >= 0) { x = menus[menu].x; y = 1 + sel; }
     if (x != curx || y != cury) {
@@ -479,11 +525,11 @@ static void file_go(int to)
     if (i < 0) i = 0;
     d = i - (int)ftop;
     ftop = i;
-    if (d > 0 && d < FROWS) {
-        memmove(files, files + d, (FROWS - d) * sizeof(files[0]));
-        memset(files + FROWS - d, 0, d * sizeof(files[0]));
-    } else if (d < 0 && -d < FROWS) {
-        memmove(files - d, files, (FROWS + d) * sizeof(files[0]));
+    if (d > 0 && d < FMAX) {
+        memmove(files, files + d, (FMAX - d) * sizeof(files[0]));
+        memset(files + FMAX - d, 0, d * sizeof(files[0]));
+    } else if (d < 0 && -d < FMAX) {
+        memmove(files - d, files, (FMAX + d) * sizeof(files[0]));
         memset(files, 0, -d * sizeof(files[0]));
     } else memset(files, 0, sizeof(files));
     fask = 1;
@@ -507,7 +553,7 @@ static void file_rows(unsigned char *p, unsigned len)
     if ((p[2] | p[3] << 8) != ftop) return;     /* scrolled since; more is coming */
     p += 4;
     memset(files, 0, sizeof(files));
-    for (i = 0; i < FROWS && p + 5 <= end; i++) {
+    for (i = 0; i < FMAX && p + 5 <= end; i++) {
         n = p[4];
         if (n > sizeof(files[0].name) - 1 || p + 5 + n > end) break;
         files[i].id = p[0] | p[1] << 8;
@@ -522,6 +568,8 @@ static void file_rows(unsigned char *p, unsigned len)
 static void focus_files(int on)
 {
     infiles = on;
+    interm = 0;
+    tstale[0] = 1;
     memset(fstale + FTOP, 1, FROWS);
 }
 
@@ -567,7 +615,7 @@ static void go_blank(void)
     name[0] = 0;
     blank = 1;
     panel = PANEL;
-    infiles = 1;
+    focus_files(1);
     redraw_all();
 }
 
@@ -643,7 +691,7 @@ static void choose(unsigned id, const char *s)
 /* does the key mean the same in the list and in an empty tab? */
 static int everywhere(int k)
 {
-    return k >= K_F1 && k <= K_F10 ? 1 : k < 32 && k != 8 && k != '\t' && k != '\r' && k != '\n' && k != ESC;
+    return k >= K_F1 ? 1 : k < 32 && k != 8 && k != '\t' && k != '\r' && k != '\n' && k != ESC;
 }
 
 /* a key while in the list; returns it if it means the same everywhere, else 0 */
@@ -674,9 +722,63 @@ static int file_key(int k)
 static void toggle_files(void)
 {
     panel = infiles ? 0 : PANEL;
-    infiles = !infiles;
+    focus_files(!infiles);
     moved(cy);
     redraw_all();
+}
+
+/* ---- terminal ---- */
+
+static void size_term(int h)
+{
+    termh = h;
+    interm = h != 0;
+    infiles = blank && !h;
+    moved(cy);
+    file_go(fsel);
+    redraw_all();
+}
+
+/* to the terminal, showing it if needed; from the terminal, hide it */
+static void toggle_term(void)
+{
+    if (termh && !interm) {
+        focus_files(0);
+        interm = 1;
+        return;
+    }
+    if (!online || !core_ask('T', termh ? 0 : TERMROWS)) {
+        say(online ? "Cannot do that right now" : "The connection is gone");
+        return;
+    }
+    if (!termh) {
+        int i;
+        for (i = 0; i < TERMROWS * COLS; i++) tscreen[i / COLS][i % COLS] = 0x0720;
+        trow = tcol = 0;
+    }
+    size_term(termh ? 0 : TERMROWS + 1);
+}
+
+/* special keys go by number, counting from the up arrow as 1 */
+static void term_key(int k)
+{
+    if (!online || !core_ask('K', k >= K_UP ? k - K_UP + 1 : k << 8))
+        say(online ? "Cannot do that right now" : "The connection is gone");
+}
+
+/* a row from the PC: runs of attribute, length, characters; the rest is blank */
+static void term_row(unsigned char *p, unsigned len)
+{
+    unsigned char *end = p + len;
+    unsigned *c, *stop, a, n;
+    if (!len || *p >= TERMROWS) return;
+    c = tscreen[*p]; stop = c + COLS;
+    tstale[*p++ + 1] = 1;
+    while (p + 2 < end) {
+        a = (unsigned)*p++ << 8;
+        for (n = *p++; n && p < end && c < stop; n--) *c++ = a | *p++;
+    }
+    while (c < stop) *c++ = 0x0720;
 }
 
 /* ---- settings ---- */
@@ -772,8 +874,12 @@ static int menu_key(int k)
         show_menu(-1);
         return k;
     }
-    for (i = 0; i < m->n; i++)          /* the shortcuts it shows work too */
-        if (k == m->item[i].key) { show_menu(-1); return k; }
+    for (i = 0; i < m->n; i++)          /* its letter, or the shortcut it shows */
+        if (k == m->item[i].key || (k < 128 && toupper(k) == toupper(m->item[i].hot))) {
+            k = m->item[i].key;
+            show_menu(-1);
+            return k;
+        }
     return 0;
 }
 
@@ -787,7 +893,8 @@ static int do_key(int k)
     if (setting >= 0) { settings_key(k); return 0; }
     for (i = 0; i < MENUS; i++)
         if (k == ALT(menus[i].title[1])) { show_menu(i); return 0; }
-    if (menu >= 0 && !(k = menu_key(k))) return 0;
+    if (menu >= 0) { if (!(k = menu_key(k))) return 0; }
+    else if (interm && k < ALT('A')) { term_key(k); return 0; }     /* all but Alt is for the program */
     if (infiles && !(k = file_key(k))) return 0;
     if (blank && !everywhere(k)) { say("This tab is empty. Ctrl-B, then choose a file"); return 0; }
     switch (k) {
@@ -798,7 +905,9 @@ static int do_key(int k)
     case CTRL('W'): close_tab(); break;
     case K_F3: go_tab((cur + ntabs - 1) % ntabs); break;
     case K_F4: go_tab((cur + 1) % ntabs); break;
-    case CTRL('B'): toggle_files(); break;
+    case CTRL('B'): case ALT('B'): toggle_files(); break;
+    case ALT('C'): toggle_term(); break;
+    case ALT('T'): focus_files(0); break;
     case K_F1: help = 1; break;
     case K_F2: setting = 0; break;
     case K_UP: if (cy) go(cy - 1); break;
@@ -878,10 +987,9 @@ static int keys(void)
                 else {
                     if (i >= n) { usleep(20000); n = read(0, b, sizeof(b)); i = 0; }
                     if (i < n && b[i] == '~') i++;
-                    k = k == '5' ? K_PGUP : k == '6' ? K_PGDN : k == '3' ? 127 : 0;
+                    k = k == '5' ? K_PGUP : k == '6' ? K_PGDN : k == '2' ? K_INS : k == '3' ? 127 : 0;
                 }
-            } else k = k == 'a' ? K_F1 : k == 'b' ? K_F2 : k == 'c' ? K_F3 : k == 'd' ? K_F4
-                    : k == 'j' ? K_F10 : k >= 'A' && k <= 'Z' ? ALT(k) : 0;
+            } else k = k >= 'a' && k <= 'l' ? K_F1 + k - 'a' : k >= 'A' && k <= 'Z' ? ALT(k) : 0;
         }
         if (k && on_key(k)) return 1;
     }
@@ -945,6 +1053,18 @@ static void message(int type, uint16_t seq, unsigned char *p, unsigned len)
         strncpy(lang, n < len ? (char *)p + n : "", sizeof(lang) - 1);
         stale[ROWS - 1] = 1;
         break;
+    case 's':
+        core_msg(type, seq, p, len);
+        term_row(p, len);
+        break;
+    case 'u':
+        core_msg(type, seq, p, len);
+        if (!termh) break;
+        if (!p[0]) { size_term(0); break; }     /* the shell is gone */
+        trow = p[1] < TERMROWS ? p[1] : 0;
+        tcol = p[2] < COLS ? p[2] : 0;
+        tack = 1;
+        break;
     case 'l':
         core_msg(type, seq, p, len);
         file_rows(p, len);
@@ -963,6 +1083,7 @@ static void lost(void)
     close(sock);
     sock = -1; online = 0;
     if (waiting) { waiting = 0; tab_failed(); }
+    if (termh) size_term(0);
     say("Lost the PC. Your last few edits may not have arrived");
 }
 
@@ -1080,6 +1201,7 @@ int main(int argc, char **argv)
     while (!quit) {
         if ((quit = release_keys())) break;
         draw();
+        if (tack && online && core_send('U')) tack = 0;
         if (fask && opened && online && !waiting && core_ask('L', ftop)) fask = 0;
         if (sock >= 0 && online && opened && (n = core_batch()))
             if (write(sock, oq, n) != n) lost();
