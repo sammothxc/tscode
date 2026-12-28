@@ -18,36 +18,71 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import highlight  # noqa: E402
 
 print = functools.partial(print, flush=True)
-VERSION = 1
+VERSION = 2
 LMAX = 250              # longest line the client can edit
 NEAR = 250              # lines this far from the last request are forgotten
 MAX_LINES = 32000
-GIT_EVERY = 5           # seconds between looks at the branch
+GIT_EVERY = 5           # seconds between looks at git and the folders
+LIST_ROWS = 22          # file list rows on the client's screen
+MAX_LIST = 5000
+UNSAVED = 0xFE          # the client's square mark
 
 
-async def git_branch(folder):
-    """-> "main", "main*" with uncommitted changes, or "" without git"""
+async def git(folder, *args):
+    """-> what it prints, or None if it fails"""
     try:
         p = await asyncio.create_subprocess_exec(
-            "git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", folder,
-            "status", "--porcelain=v2", "--branch",
+            "git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", folder, *args,
             stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
     except OSError:
-        return ""
+        return None
     try:
-        out = (await p.communicate())[0].decode("utf-8", "replace").splitlines()
+        out = os.fsdecode((await p.communicate())[0])
     finally:
         if p.returncode is None:
             p.kill()
-    if p.returncode:
-        return ""
-    info = dict(l[2:].split(" ", 1) for l in out if l.startswith("# ") and " " in l[2:])
+    return None if p.returncode else out
+
+
+async def git_status(folder):
+    """-> (branch, marks). The branch is "main", "main*" with uncommitted changes, or
+    "" without git. marks has a letter for each changed path below folder; a path
+    ending in / stands for everything in it."""
+    out, prefix = await git(folder, "status", "--porcelain=v2", "--branch", "-z"), None
+    if out is not None:
+        prefix = await git(folder, "rev-parse", "--show-prefix")
+    if prefix is None:
+        return "", {}
+    prefix, info, marks = prefix.rstrip("\n"), {}, {}
+    out = iter(out.split("\0"))
+    for l in out:
+        kind = l[:1]
+        if kind == "#":
+            key, _, info[key] = l[2:].partition(" ")
+            continue
+        if kind == "?":
+            letter, path = "?", l[2:]
+        elif kind in ("1", "2"):
+            letter = l[3] if l[3] != "." else l[2]
+            path = l.split(" ", 8 if kind == "1" else 9)[-1]
+            if kind == "2":
+                next(out, None)                         # the name it had before
+        elif kind == "u":
+            letter, path = "U", l.split(" ", 10)[-1]
+        else:
+            continue
+        if path.startswith(prefix):
+            marks[path[len(prefix):]] = letter
+        elif path.endswith("/") and prefix.startswith(path):
+            marks[""] = letter                          # all of folder is untracked
+        else:
+            marks.setdefault("../", letter)             # elsewhere, for the branch's *
     head = info.get("branch.head", "")
     if head == "(detached)":
         head = info.get("branch.oid", "")[:7]
     if len(head) > 20:
         head = head[:18] + ".."
-    return head + "*" * any(not l.startswith("#") for l in out)
+    return head + "*" * bool(marks), marks
 
 
 class Doc:
@@ -124,7 +159,12 @@ class Session:
         self.doc = None
         self.have = []          # colors the client has for each line; None if not loaded
         self.warned = False
-        self.saved = asyncio.Event()
+        self.poke = asyncio.Event()     # look at git now
+        self.asked_git = False
+        self.branch, self.marks, self.shown = "", {}, None
+        self.top = None         # first file list row on the client's screen
+        self.listed = None      # what it was last sent
+        self.ids, self.paths = {}, []   # the numbers it knows paths by
 
     def send(self, kind, payload=b""):
         body = kind.encode() + struct.pack("<H", self.seq & 0xFFFF) + payload
@@ -133,19 +173,94 @@ class Session:
     def message(self, text):
         self.send("m", bytes([self.doc.dirty]) + text.encode("ascii", "replace")[:76])
 
-    def open(self, path):
+    def open(self, path, switch=False):
         doc = self.server.open(path)
+        self.warned = False
         self.doc, self.have = doc, [None] * len(doc.lines)
-        name = os.path.relpath(doc.path, self.server.root).encode("ascii", "replace")
+        rel = os.path.relpath(doc.path, self.server.root)
+        for i, ch in enumerate(rel):                    # show where it is in the list
+            if ch == "/" and not switch:
+                self.server.expanded.add(rel[:i + 1])
+        name = rel.encode("ascii", "replace")
         self.send("o", struct.pack("<HBB", len(doc.lines), doc.dirty, doc.tabs) + name[-60:])
-        if doc.dirty:
+        if doc.dirty and not switch:
             self.message("Restored your unsaved changes")
         elif doc.stamp is None:
             self.message("New file")
 
+    def info(self):
+        """keep the branch and language in the client's status bar right"""
+        now = self.branch, highlight.title(self.doc.path, self.doc.lang)
+        if now != self.shown:
+            self.send("i", now[0].encode("ascii", "replace") + b"\0" + now[1].encode())
+            self.shown = now
+
+    def list(self):
+        """send the file list rows on the client's screen if they are different now"""
+        if self.top is None:
+            return
+        root, marks, shown = self.server.root, self.marks, self.server.expanded
+        unsaved = {os.path.relpath(d.path, root) for d in self.server.docs.values() if d.dirty}
+        this = os.path.relpath(self.doc.path, root)
+        inside = {}                                     # folders with changes in them
+        for path, mark in [(p, ord(m)) for p, m in marks.items()] + [(p, UNSAVED) for p in unsaved]:
+            for i, ch in enumerate(path):
+                if ch == "/":
+                    inside[path[:i + 1]] = mark
+        rows = self.server.tree()
+        out = struct.pack("<HH", len(rows), self.top)
+        for path, depth in rows[self.top:self.top + LIST_ROWS]:
+            if path not in self.ids:
+                self.paths.append(path)
+                self.ids[path] = len(self.paths)
+            flags, mark = min(depth, 7), ord(" ")
+            if path.endswith("/"):
+                flags |= 8 | (path in shown) << 4
+                if path not in shown:
+                    mark = inside.get(path, mark)
+            else:
+                flags |= (path == this) << 5
+                if path in unsaved:
+                    mark = UNSAVED
+                elif path in marks:
+                    mark = ord(marks[path])
+            if mark == ord(" ") and any(path.startswith(p) for p in marks if p == "" or p.endswith("/")):
+                mark = ord("?")
+            name = path.rstrip("/").rsplit("/", 1)[-1].encode("ascii", "replace")[:20]
+            out += struct.pack("<HBBB", self.ids[path], flags, mark, len(name)) + name
+        if out != self.listed:
+            self.send("l", out)
+            self.listed = out
+
+    def enter(self, number):
+        """a row was chosen: open the file, or open or close the folder"""
+        if not 0 < number <= len(self.paths):
+            raise ValueError("no such row")
+        path = self.paths[number - 1]
+        if path.endswith("/"):
+            self.server.expanded ^= {path}
+            return
+        full = os.path.join(self.server.root, path)
+        try:
+            if not os.path.exists(full) and os.path.realpath(full) not in self.server.docs:
+                raise ValueError("That file is gone")
+            self.open(path, switch=True)
+            self.poke.set()
+        except (OSError, ValueError) as e:
+            self.message(str(getattr(e, "strerror", None) or e))
+
     def op(self, kind, a):
         doc, lines, have = self.doc, self.doc.lines, self.have
         self.seq += 1
+        if kind == "L":
+            self.top, self.listed = a[0] | a[1] << 8, None
+            self.list()
+            return
+        if kind == "E":
+            self.enter(a[0] | a[1] << 8)
+            self.info()
+            self.list()
+            return
         if kind == "S":
             if doc.changed_on_disk() and not self.warned:
                 self.warned = True
@@ -154,8 +269,9 @@ class Session:
             self.warned = False
             try:
                 doc.save()
-                self.saved.set()
+                self.poke.set()
                 self.message("Saved")
+                self.list()
             except OSError as e:
                 self.message(f"Not saved: {e.strerror}")
             return
@@ -186,7 +302,9 @@ class Session:
             have[line:line + 2] = [b"?"]
         else:
             raise ValueError("unknown operation")
-        doc.dirty = True
+        if not doc.dirty:
+            doc.dirty = True
+            self.list()
 
     def refresh(self):
         """send colors that differ from what the client has"""
@@ -196,22 +314,18 @@ class Session:
                 self.have[i] = runs
 
     async def watch(self):
-        """keep the branch and language in the client's status bar right"""
-        lang = highlight.title(self.doc.path, self.doc.lang)
-        branch, shown = "", None
+        """notice what changes on the PC"""
         while True:
-            if branch != shown:
-                self.send("i", branch.encode("ascii", "replace") + b"\0" + lang.encode())
-                shown = branch
-                if not branch:                          # git may be slow the first time
-                    branch = await git_branch(self.server.root)
-                    continue
-            try:
-                await asyncio.wait_for(self.saved.wait(), GIT_EVERY)
-            except asyncio.TimeoutError:
-                pass
-            self.saved.clear()
-            branch = await git_branch(self.server.root)
+            self.info()
+            self.list()
+            if self.asked_git:
+                try:
+                    await asyncio.wait_for(self.poke.wait(), GIT_EVERY)
+                except asyncio.TimeoutError:
+                    pass
+            self.asked_git = True
+            self.poke.clear()
+            self.branch, self.marks = await git_status(self.server.root)
 
     async def frame(self):
         n = (await self.r.readexactly(1))[0]
@@ -252,8 +366,29 @@ class Server:
     def __init__(self, root, code):
         self.root, self.code = os.path.realpath(root), code.encode()
         self.docs = {}          # kept between connections, so nothing typed is lost
+        self.expanded = set()   # folders open in the file list, each ending in /
         self.current = None
         self.failures = 0
+
+    def tree(self):
+        """-> [(path, depth)] of the file list; folders end in / and come first"""
+        rows = []
+
+        def walk(folder, depth):
+            try:
+                with os.scandir(os.path.join(self.root, folder)) as it:
+                    found = [(not e.is_dir(follow_symlinks=False), e.name.lower(), e.name) for e in it if e.name != ".git"]
+            except OSError:
+                return
+            for is_file, _, name in sorted(found):
+                if len(rows) >= MAX_LIST:
+                    return
+                path = folder + name + "/" * (not is_file)
+                rows.append((path, depth))
+                if path in self.expanded:
+                    walk(path, depth + 1)
+        walk("", 0)
+        return rows
 
     async def check(self, code):
         if self.failures >= 10:

@@ -23,14 +23,17 @@
 #include <arpa/inet.h>
 #include "core.h"
 
-#define VERSION  1
+#define VERSION  2
 #define PORT     8088
 #define COLS     80
 #define ROWS     25
 #define TOP      1              /* first text row */
 #define TEXTROWS (ROWS - TOP - 1)
 #define GUTTER   6
-#define TEXTCOLS (COLS - GUTTER)
+#define TEXTCOLS (COLS - GUTTER - panel)
+#define PANEL    22             /* width of the file list with its border */
+#define FTOP     (TOP + 1)      /* its first row, under the heading */
+#define FROWS    (ROWS - FTOP - 1)
 #define TABW     4
 
 #define MK_FP(s, o) ((void __far *)((unsigned long)(s) << 16 | (unsigned)(o)))
@@ -59,18 +62,29 @@ static int sock = -1, online;
 static char name[64], status[80];
 static char branch[24], lang[12];       /* for the status bar, from the PC */
 static int dirty, tabs, opened, help;
+static int waiting;             /* asked for another file: nothing may be queued until it is here */
 
 static unsigned cy, cx, want;   /* cursor line, column, column to return to */
 static unsigned top, left;      /* first line and screen column shown */
-static unsigned char stale[ROWS];
+static unsigned char stale[ROWS], fstale[ROWS];  /* rows to redraw: text, file list */
 static int curx = -1, cury = -1;
 static unsigned char inbuf[1024];
 static unsigned inlen;
 
+/* ---- file list: the PC keeps the tree, this is the part on screen ---- */
+#define FD_DEPTH 7
+#define FD_DIR   8
+#define FD_OPEN  16             /* a folder showing its files */
+#define FD_THIS  32             /* the file being edited */
+static struct { unsigned id; unsigned char flags, mark; char name[21]; } files[FROWS];
+static unsigned ftop, fsel, ftotal;
+static int panel = PANEL;       /* its width, 0 when hidden */
+static int infiles, fask;       /* keys go to the list; it needs asking for */
+
 /* ---- menus: choosing an item is the same as pressing its key ---- */
 #define MENUS    5
 #define MENUW    20             /* width of an open menu */
-#define MENUROWS 2              /* most items in one */
+#define MENUROWS 3              /* most items in one */
 static const struct menu {
     const char *title;
     unsigned char x, n;         /* screen column, items */
@@ -78,7 +92,7 @@ static const struct menu {
 } menus[MENUS] = {
     { " File ",  0, 2, { { " Save           ^S", CTRL('S') }, { " Quit           ^Q", CTRL('Q') } } },
     { " Edit ",  6, 0 },
-    { " View ", 12, 2, { { " Next theme     ^T", CTRL('T') }, { " Help           F1", K_F1 } } },
+    { " View ", 12, 3, { { " File list      ^B", CTRL('B') }, { " Next theme     ^T", CTRL('T') }, { " Help           F1", K_F1 } } },
     { " Git ",  18, 0 },
     { " Run ",  23, 0 },
 };
@@ -102,7 +116,7 @@ void ui_lines(unsigned from, unsigned to)
 }
 
 static void redraw_text(void) { memset(stale + TOP, 1, TEXTROWS); }
-static void redraw_all(void) { memset(stale, 1, ROWS); }
+static void redraw_all(void) { memset(stale, 1, ROWS); memset(fstale, 1, ROWS); }
 
 static void say(const char *s)
 {
@@ -138,7 +152,7 @@ static unsigned col_at(Line *w, unsigned x)
 static void draw_line(int row)
 {
     unsigned l = top + row - TOP, x = 0, i, end = left + TEXTCOLS;
-    unsigned __far *v = video + row * COLS;
+    unsigned __far *v = video + row * COLS + panel;
     unsigned blank = (unsigned)th[0] << 8 | ' ';
     char num[GUTTER + 1];
     Line *w;
@@ -146,7 +160,7 @@ static void draw_line(int row)
     memset(num, ' ', GUTTER);
     if (l < total) number(num, l + 1, GUTTER - 1);
     num[GUTTER] = 0;
-    put_text(row, 0, num, GUTTER, th[l == cy ? S_CURNUM : S_NUM]);
+    put_text(row, panel, num, GUTTER, th[l == cy ? S_CURNUM : S_NUM]);
     v += GUTTER;
     w = core_line(l);
     if (w) {
@@ -163,6 +177,29 @@ static void draw_line(int row)
     }
     if (x < left) x = left;
     while (x++ < end) *v++ = blank;
+}
+
+static void draw_file(int row)
+{
+    char s[PANEL];
+    int i = row - FTOP, a = th[0], d, n;
+    memset(s, ' ', PANEL - 1);
+    s[PANEL - 1] = 0;
+    if (i < 0) { memcpy(s + 1, "FILES", 5); a = th[S_CURNUM]; }
+    else if (files[i].id) {
+        int f = files[i].flags;
+        d = (f & FD_DEPTH) * 2;
+        if (d > 8) d = 8;
+        s[1 + d] = f & FD_DIR ? (f & FD_OPEN ? 0x1F : '+') : f & FD_THIS ? 0x10 : ' ';
+        n = strlen(files[i].name);
+        if (n > PANEL - 7 - d) { n = PANEL - 7 - d; s[3 + d + n] = '~'; }
+        memcpy(s + 3 + d, files[i].name, n);
+        s[PANEL - 3] = files[i].mark;
+        if (f & FD_THIS) a = th[S_CURNUM];
+        if (infiles && ftop + i == fsel) a = th[S_BAR];
+    }
+    put_text(row, 0, s, PANEL - 1, a);
+    put_text(row, PANEL - 1, "\263", 1, th[S_NUM]);
 }
 
 /* branch, message, position, language; a long message pushes out the names */
@@ -209,6 +246,7 @@ static void draw_help(void)
         "",
         "  F10      Menus (or Alt and the first letter)",
         "  Ctrl-S   Save on the PC",
+        "  Ctrl-B   File list: go to it, or hide it",
         "  Ctrl-T   Change theme",
         "  Ctrl-Q   Quit (the PC keeps unsaved edits)",
         "  Home End PgUp PgDn and arrows move",
@@ -216,7 +254,7 @@ static void draw_help(void)
         "  Press any key",
     };
     int i;
-    for (i = 0; i < 9; i++) put_text(8 + i, 16, text[i], 48, th[S_BOX]);
+    for (i = 0; i < 10; i++) put_text(8 + i, 16, text[i], 48, th[S_BOX]);
 }
 
 static void draw(void)
@@ -226,15 +264,20 @@ static void draw(void)
     char out[16];
 
     if (stale[0]) draw_bar();
-    for (r = TOP; r < ROWS - 1; r++) if (stale[r]) draw_line(r);
+    for (r = TOP; r < ROWS - 1; r++) {
+        if (panel && fstale[r]) draw_file(r);
+        if (stale[r]) draw_line(r);
+    }
     if (stale[ROWS - 1]) draw_status();
     memset(stale, 0, ROWS);
+    memset(fstale, 0, ROWS);
     if (help) draw_help();
     if (menu >= 0) draw_menu();
 
     w = core_line(cy);
-    x = GUTTER + (w ? vcol(w, cx) - left : 0);
+    x = panel + GUTTER + (w ? vcol(w, cx) - left : 0);
     y = TOP + cy - top;
+    if (infiles) { x = 1; y = FTOP + fsel - ftop; }
     if (menu >= 0) { x = menus[menu].x; y = 1 + sel; }
     if (x != curx || y != cury) {
         sprintf(out, "\033[%d;%dH", y + 1, x + 1);
@@ -344,12 +387,102 @@ static void delete(void)
     else if (cy + 1 < total) edited(online && core_join(cy), cy);
 }
 
+/* ---- file list ---- */
+
+static void file_go(int to)
+{
+    int i, d;
+    if (to >= (int)ftotal) to = ftotal - 1;
+    if (to < 0) to = 0;
+    fsel = to;
+    memset(fstale + FTOP, 1, FROWS);
+    if (fsel >= ftop && fsel < ftop + FROWS) return;
+    /* jump half a page, keeping the rows that stay in view */
+    i = fsel - FROWS / 2;
+    if (i > (int)ftotal - FROWS) i = ftotal - FROWS;
+    if (i < 0) i = 0;
+    d = i - (int)ftop;
+    ftop = i;
+    if (d > 0 && d < FROWS) {
+        memmove(files, files + d, (FROWS - d) * sizeof(files[0]));
+        memset(files + FROWS - d, 0, d * sizeof(files[0]));
+    } else if (d < 0 && -d < FROWS) {
+        memmove(files - d, files, (FROWS + d) * sizeof(files[0]));
+        memset(files, 0, -d * sizeof(files[0]));
+    } else memset(files, 0, sizeof(files));
+    fask = 1;
+}
+
+/* rows from the PC: id(2) flags mark n name(n) */
+static void file_rows(unsigned char *p, unsigned len)
+{
+    unsigned char *end = p + len;
+    unsigned i, n;
+    if (len < 4) return;
+    ftotal = p[0] | p[1] << 8;
+    if ((p[2] | p[3] << 8) != ftop) return;     /* scrolled since; more is coming */
+    p += 4;
+    memset(files, 0, sizeof(files));
+    for (i = 0; i < FROWS && p + 5 <= end; i++) {
+        n = p[4];
+        if (n > sizeof(files[0].name) - 1 || p + 5 + n > end) break;
+        files[i].id = p[0] | p[1] << 8;
+        files[i].flags = p[2]; files[i].mark = p[3];
+        memcpy(files[i].name, p + 5, n);
+        if (!infiles && (p[2] & FD_THIS)) fsel = ftop + i;
+        p += 5 + n;
+    }
+    file_go(fsel);
+}
+
+static void focus_files(int on)
+{
+    infiles = on;
+    memset(fstale + FTOP, 1, FROWS);
+}
+
+/* a key while in the list; returns it if it means the same everywhere, else 0 */
+static int file_key(int k)
+{
+    unsigned i = fsel - ftop, id = files[i].id, f = files[i].flags;
+    switch (k) {
+    case K_UP: file_go(fsel - 1); return 0;
+    case K_DOWN: file_go(fsel + 1); return 0;
+    case K_PGUP: file_go((int)fsel - (FROWS - 1)); return 0;
+    case K_PGDN: file_go(fsel + FROWS - 1); return 0;
+    case K_HOME: file_go(0); return 0;
+    case K_END: file_go(ftotal - 1); return 0;
+    case ESC: focus_files(0); return 0;
+    case K_LEFT: case K_RIGHT:
+        if (!(f & FD_DIR) || (k == K_RIGHT) == !!(f & FD_OPEN)) return 0;
+        /* fall through */
+    case '\r': case '\n':
+        if (!id) return 0;
+        if (f & FD_THIS) { focus_files(0); return 0; }
+        if (!online || !core_ask('E', id)) say(online ? "Cannot do that right now" : "The connection is gone");
+        else if (!(f & FD_DIR)) { waiting = 1; say("Opening..."); }
+        return 0;
+    case 8: case '\t': return 0;
+    }
+    return k < 32 || k == K_F1 || k == K_F10 ? k : 0;
+}
+
+/* to the list, showing it if needed; from the list, hide it */
+static void toggle_files(void)
+{
+    panel = infiles ? 0 : PANEL;
+    infiles = !infiles;
+    moved(cy);
+    redraw_all();
+}
+
 /* open menu m, or close with -1 */
 static void show_menu(int m)
 {
     menu = m; sel = 0;
     stale[0] = 1;
     memset(stale + 1, 1, MENUROWS);     /* what the last one covered */
+    memset(fstale + 1, 1, MENUROWS);
 }
 
 /* a key while a menu is open; returns the key of the item chosen, or 0 */
@@ -383,6 +516,8 @@ static int on_key(int k)
     for (i = 0; i < MENUS; i++)
         if (k == ALT(menus[i].title[1])) { show_menu(i); return 0; }
     if (menu >= 0 && !(k = menu_key(k))) return 0;
+    if (waiting && online && k != CTRL('Q')) return 0;
+    if (infiles && !(k = file_key(k))) return 0;
     switch (k) {
     case K_F10: show_menu(0); break;
     case CTRL('Q'): return 1;
@@ -392,6 +527,7 @@ static int on_key(int k)
         redraw_all();
         say(theme_names[theme]);
         break;
+    case CTRL('B'): toggle_files(); break;
     case K_F1: help = 1; break;
     case K_UP: if (cy) go(cy - 1); break;
     case K_DOWN: go(cy + 1); break;
@@ -467,14 +603,19 @@ static void message(int type, uint16_t seq, unsigned char *p, unsigned len)
     unsigned n;
     switch (type) {
     case 'o':
+        core_msg(type, seq, p, len);
         core_open(p[0] | p[1] << 8);
+        cy = cx = want = top = left = 0;
+        waiting = 0;
+        focus_files(0);
         dirty = p[2]; tabs = p[3];
         len -= 4;
         if (len > sizeof(name) - 1) len = sizeof(name) - 1;
         memcpy(name, p + 4, len);
         name[len] = 0;
+        say(opened ? "" : "F1 for help");
+        if (!opened) fask = 1;
         opened = 1;
-        say("F1 for help");
         core_focus(0);
         redraw_all();
         break;
@@ -497,9 +638,14 @@ static void message(int type, uint16_t seq, unsigned char *p, unsigned len)
         strncpy(lang, n < len ? (char *)p + n : "", sizeof(lang) - 1);
         stale[ROWS - 1] = 1;
         break;
+    case 'l':
+        core_msg(type, seq, p, len);
+        file_rows(p, len);
+        break;
     default:
         core_msg(type, seq, p, len);
     }
+    if (!oqlen) waiting = 0;            /* answered without a file: it could not be opened */
 }
 
 static void lost(void)
@@ -623,6 +769,7 @@ int main(int argc, char **argv)
     redraw_all();
     while (!quit) {
         draw();
+        if (fask && opened && online && !waiting && core_ask('L', ftop)) fask = 0;
         if (sock >= 0 && online && opened && (n = core_batch()))
             if (write(sock, oq, n) != n) lost();
         FD_ZERO(&fds);
@@ -632,7 +779,7 @@ int main(int argc, char **argv)
         if (FD_ISSET(0, &fds)) quit = keys();           /* typing always comes first */
         else if (sock >= 0) {
             receive();
-            if (opened) core_focus(cy);
+            if (opened) { if (!waiting) core_focus(cy); }
             else if (!online) break;            /* turned away */
         }
     }

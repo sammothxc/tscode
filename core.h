@@ -35,6 +35,7 @@ int      core_splice(unsigned l, unsigned col, unsigned del, const char *s, unsi
 int      core_split(unsigned l, unsigned col);
 int      core_join(unsigned l);                 /* append line l+1 to line l */
 int      core_send(int type);                   /* an operation without arguments */
+int      core_ask(int type, unsigned arg);      /* one with a number */
 unsigned core_batch(void);                      /* bytes of oq to send now */
 void     core_msg(int type, uint16_t seq, const unsigned char *p, unsigned len);
 #endif

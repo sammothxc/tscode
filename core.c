@@ -98,6 +98,13 @@ static unsigned get16(const unsigned char *p) { return p[0] | (unsigned)p[1] << 
 
 int core_send(int type) { return put(type, 0) != 0; }
 
+int core_ask(int type, unsigned arg)
+{
+    unsigned char *f = put(type, 2);
+    if (f) put16(f, arg);
+    return f != 0;
+}
+
 unsigned core_batch(void)
 {
     unsigned n = 0;
