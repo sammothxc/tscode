@@ -23,7 +23,7 @@
 #include <arpa/inet.h>
 #include "core.h"
 
-#define VERSION  2
+#define VERSION  3
 #define PORT     8088
 #define COLS     80
 #define ROWS     25
@@ -39,7 +39,7 @@
 #define MK_FP(s, o) ((void __far *)((unsigned long)(s) << 16 | (unsigned)(o)))
 #define BIOS(o)     (*(volatile unsigned char __far *)MK_FP(0x40, o))
 
-enum { K_UP = 256, K_DOWN, K_LEFT, K_RIGHT, K_HOME, K_END, K_PGUP, K_PGDN, K_INS, K_F1, K_F10 };
+enum { K_UP = 256, K_DOWN, K_LEFT, K_RIGHT, K_HOME, K_END, K_PGUP, K_PGDN, K_INS, K_F1, K_F2, K_F10 };
 #define CTRL(c) ((c) & 31)
 #define ALT(c)  (512 + (c))
 #define ESC     27
@@ -52,7 +52,7 @@ static const unsigned char themes[3][S_COUNT] = {
     { 0x07,0x0F,0x07,0x08,0x07,0x0F,0x07,0x0F, 0x70,0x0F,0x08,0x0F,0x70,0x70 },   /* shades */
     { 0x07,0x0F,0x07,0x07,0x07,0x0F,0x07,0x01, 0x70,0x0F,0x07,0x0F,0x70,0x70 },   /* MDA: 1 is underlined */
 };
-static const char *const theme_names[3] = { "color", "Shades", "Mono" };
+static const char *const theme_names[3] = { "Color", "Shades", "Mono" };
 static const unsigned char *th;
 static int theme;
 
@@ -90,7 +90,7 @@ static const struct menu {
     unsigned char x, n;         /* screen column, items */
     struct { const char *text; int key; } item[MENUROWS];
 } menus[MENUS] = {
-    { " File ",  0, 2, { { " Save           ^S", CTRL('S') }, { " Quit           ^Q", CTRL('Q') } } },
+    { " File ",  0, 3, { { " Save           ^S", CTRL('S') }, { " Settings       F2", K_F2 }, { " Quit           ^Q", CTRL('Q') } } },
     { " Edit ",  6, 0 },
     { " View ", 12, 3, { { " File list      ^B", CTRL('B') }, { " Next theme     ^T", CTRL('T') }, { " Help           F1", K_F1 } } },
     { " Git ",  18, 0 },
@@ -98,6 +98,24 @@ static const struct menu {
 };
 #define MENUEND  28             /* the file name goes right of this */
 static int menu = -1, sel;      /* open menu or -1, item in it */
+
+/* ---- settings: kept in ~/.tscode on this machine ---- */
+static int autosave = 1;        /* the PC does it, and is told when we connect */
+static int unkept;              /* changed since they were written */
+static const char *const off_on[2] = { "off", "on" };
+static const struct {
+    const char *name, *key;
+    const char *const *values;
+    int count, *value;
+} settings[] = {
+    { "Auto save", "autosave", off_on, 2, &autosave },
+    { "Theme", "theme", theme_names, 3, &theme },
+};
+enum { SET_AUTOSAVE, SET_THEME, SETTINGS };
+static int setting = -1;        /* row chosen in the settings box, -1 when closed */
+#define SETROW   9              /* screen row of the first one */
+#define SETCOL   19
+#define SETW     42
 
 /* ---- screen ---- */
 
@@ -248,13 +266,29 @@ static void draw_help(void)
         "  Ctrl-S   Save on the PC",
         "  Ctrl-B   File list: go to it, or hide it",
         "  Ctrl-T   Change theme",
+        "  F2       Settings",
         "  Ctrl-Q   Quit (the PC keeps unsaved edits)",
         "  Home End PgUp PgDn and arrows move",
         "",
         "  Press any key",
     };
     int i;
-    for (i = 0; i < 10; i++) put_text(8 + i, 16, text[i], 48, th[S_BOX]);
+    for (i = 0; i < 11; i++) put_text(8 + i, 16, text[i], 48, th[S_BOX]);
+}
+
+static void draw_settings(void)
+{
+    int i, a = th[S_BOX];
+    put_text(SETROW - 2, SETCOL, "  Settings", SETW, a);
+    put_text(SETROW - 1, SETCOL, "", SETW, a);
+    for (i = 0; i < SETTINGS; i++) {
+        int b = i == setting ? th[S_SEL] : a;
+        put_text(SETROW + i, SETCOL, "", SETW, b);
+        put_text(SETROW + i, SETCOL + 2, settings[i].name, 24, b);
+        put_text(SETROW + i, SETCOL + 28, settings[i].values[*settings[i].value], 10, b);
+    }
+    put_text(SETROW + i, SETCOL, "", SETW, a);
+    put_text(SETROW + i + 1, SETCOL, "  Enter changes it, Esc closes", SETW, a);
 }
 
 static void draw(void)
@@ -272,12 +306,14 @@ static void draw(void)
     memset(stale, 0, ROWS);
     memset(fstale, 0, ROWS);
     if (help) draw_help();
+    if (setting >= 0) draw_settings();
     if (menu >= 0) draw_menu();
 
     w = core_line(cy);
     x = panel + GUTTER + (w ? vcol(w, cx) - left : 0);
     y = TOP + cy - top;
     if (infiles) { x = 1; y = FTOP + fsel - ftop; }
+    if (setting >= 0) { x = SETCOL + 1; y = SETROW + setting; }
     if (menu >= 0) { x = menus[menu].x; y = 1 + sel; }
     if (x != curx || y != cury) {
         sprintf(out, "\033[%d;%dH", y + 1, x + 1);
@@ -464,7 +500,7 @@ static int file_key(int k)
         return 0;
     case 8: case '\t': return 0;
     }
-    return k < 32 || k == K_F1 || k == K_F10 ? k : 0;
+    return k < 32 || k == K_F1 || k == K_F2 || k == K_F10 ? k : 0;
 }
 
 /* to the list, showing it if needed; from the list, hide it */
@@ -474,6 +510,74 @@ static void toggle_files(void)
     infiles = !infiles;
     moved(cy);
     redraw_all();
+}
+
+/* ---- settings ---- */
+
+static void change(int i, int step)
+{
+    int to = (*settings[i].value + settings[i].count + step) % settings[i].count;
+    if (i == SET_AUTOSAVE && online && !core_ask('P', i | to << 8)) {
+        say("Cannot do that right now");
+        return;
+    }
+    *settings[i].value = to;
+    unkept = 1;
+    if (i == SET_THEME) { th = themes[theme]; redraw_all(); }
+}
+
+static const char *settings_path(void)
+{
+    static char path[80];
+    const char *home = getenv("HOME");
+    if (!home || strlen(home) > sizeof(path) - 10) home = "";
+    strcpy(path, home);
+    return strcat(path, "/.tscode");
+}
+
+/* lines of key=number; whatever is missing or makes no sense keeps its default */
+static void load_settings(void)
+{
+    char s[128], *p;
+    int i, v, n, fd = open(settings_path(), O_RDONLY);
+    if (fd < 0) return;
+    n = read(fd, s, sizeof(s) - 1);
+    close(fd);
+    s[n > 0 ? n : 0] = 0;
+    for (i = 0; i < SETTINGS; i++) {
+        if (!(p = strstr(s, settings[i].key))) continue;
+        p += strlen(settings[i].key);
+        v = *p == '=' ? p[1] - '0' : -1;
+        if (v >= 0 && v < settings[i].count) *settings[i].value = v;
+    }
+}
+
+/* only when something changed: it may be a floppy */
+static int keep_settings(void)
+{
+    char s[128];
+    int i, n = 0, fd, ok;
+    if (!unkept) return 1;
+    unkept = 0;
+    for (i = 0; i < SETTINGS; i++) n += sprintf(s + n, "%s=%d\n", settings[i].key, *settings[i].value);
+    if ((fd = open(settings_path(), O_WRONLY | O_CREAT | O_TRUNC, 0644)) < 0) return 0;
+    ok = write(fd, s, n) == n;
+    return close(fd) == 0 && ok;
+}
+
+static void settings_key(int k)
+{
+    switch (k) {
+    case K_UP: setting = (setting + SETTINGS - 1) % SETTINGS; break;
+    case K_DOWN: setting = (setting + 1) % SETTINGS; break;
+    case K_LEFT: change(setting, -1); break;
+    case K_RIGHT: case '\r': case '\n': case ' ': change(setting, 1); break;
+    case ESC: case K_F2:
+        setting = -1;
+        redraw_all();
+        if (!keep_settings()) say("Settings not kept: cannot write ~/.tscode");
+        break;
+    }
 }
 
 /* open menu m, or close with -1 */
@@ -513,6 +617,7 @@ static int on_key(int k)
     Line *w = core_line(cy);
 
     if (help) { help = 0; redraw_all(); return 0; }
+    if (setting >= 0) { settings_key(k); return 0; }
     for (i = 0; i < MENUS; i++)
         if (k == ALT(menus[i].title[1])) { show_menu(i); return 0; }
     if (menu >= 0 && !(k = menu_key(k))) return 0;
@@ -523,12 +628,12 @@ static int on_key(int k)
     case CTRL('Q'): return 1;
     case CTRL('S'): if (online && core_send('S')) say("Saving..."); break;
     case CTRL('T'):
-        theme = (theme + 1) % 3; th = themes[theme];
-        redraw_all();
+        change(SET_THEME, 1);
         say(theme_names[theme]);
         break;
     case CTRL('B'): toggle_files(); break;
     case K_F1: help = 1; break;
+    case K_F2: setting = 0; break;
     case K_UP: if (cy) go(cy - 1); break;
     case K_DOWN: go(cy + 1); break;
     case K_PGUP:
@@ -589,7 +694,7 @@ static int keys(void)
                     if (i < n && b[i] == '~') i++;
                     k = k == '5' ? K_PGUP : k == '6' ? K_PGDN : k == '3' ? 127 : 0;
                 }
-            } else k = k == 'a' ? K_F1 : k == 'j' ? K_F10 : k >= 'A' && k <= 'Z' ? ALT(k) : 0;
+            } else k = k == 'a' ? K_F1 : k == 'b' ? K_F2 : k == 'j' ? K_F10 : k >= 'A' && k <= 'Z' ? ALT(k) : 0;
         }
         if (k && on_key(k)) return 1;
     }
@@ -614,7 +719,7 @@ static void message(int type, uint16_t seq, unsigned char *p, unsigned len)
         memcpy(name, p + 4, len);
         name[len] = 0;
         say(opened ? "" : "F1 for help");
-        if (!opened) fask = 1;
+        if (!opened) { fask = 1; core_ask('P', SET_AUTOSAVE | autosave << 8); }
         opened = 1;
         core_focus(0);
         redraw_all();
@@ -627,8 +732,8 @@ static void message(int type, uint16_t seq, unsigned char *p, unsigned len)
     case 'm':
         core_msg(type, seq, p, len);
         p[len] = 0;
-        say((char *)p + 1);
-        if (!p[0] && !oqlen && dirty) { dirty = 0; stale[0] = 1; }
+        if (p[1]) say((char *)p + 1);   /* auto save says nothing */
+        if (!p[0] && dirty && !core_unsent()) { dirty = 0; stale[0] = 1; }
         break;
     case 'i':
         core_msg(type, seq, p, len);
@@ -728,7 +833,8 @@ int main(int argc, char **argv)
     int on = 1, mode, quit = 0, n;
     fd_set fds;
 
-    theme = 0;
+    if (BIOS(0x49) == 7) theme = 2;
+    load_settings();
     if (argc > 1 && !strcmp(argv[1], "-m")) { theme = 1; argv++; argc--; }
     if (argc < 3 || argc > 4 || strlen(argv[2]) > 120) {
         fprintf(stderr, "usage: tscode [-m] <pc>[:port] <file> [<code>]\n"
@@ -749,7 +855,6 @@ int main(int argc, char **argv)
     if (!dial(argv[1], argv[2], code)) return 1;
 
     mode = BIOS(0x49);
-    if (mode == 7) theme = 2;
     th = themes[theme];
     video = (unsigned __far *)MK_FP(mode == 7 ? 0xB000 : 0xB800, 0) + (tty[8] - '1') * (COLS * ROWS);
 
@@ -796,6 +901,7 @@ int main(int argc, char **argv)
     n = online && oqlen;
     if (sock >= 0) close(sock);
     restore();
+    if (!keep_settings()) fprintf(stderr, "tscode: settings not kept: cannot write ~/.tscode\n");
     if (n) strcpy(status, "the PC did not confirm your last edits");
     if (!opened || !online || n) {
         fprintf(stderr, "tscode: %s\n", status);

@@ -105,6 +105,14 @@ int core_ask(int type, unsigned arg)
     return f != 0;
 }
 
+int core_unsent(void)
+{
+    unsigned i;
+    for (i = 0; i < oqlen; i += oq[i])
+        if (oq[i + 1] == 'R' || oq[i + 1] == 'N' || oq[i + 1] == 'J') return 1;
+    return 0;
+}
+
 unsigned core_batch(void)
 {
     unsigned n = 0;
@@ -129,7 +137,9 @@ static unsigned locate(unsigned l)
 {
     unsigned i;
     for (i = 0; i < oqlen; i += oq[i]) {
-        unsigned at = get16(oq + i + 2);
+        unsigned at;
+        if (oq[i] < 4) continue;                /* no line number in it */
+        at = get16(oq + i + 2);
         switch (oq[i + 1]) {
         case 'R': if (l == at) return GONE; break;
         case 'N': if (l == at) return GONE; if (l > at) l++; break;

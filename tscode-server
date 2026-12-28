@@ -11,6 +11,7 @@ import shutil
 import signal
 import socket
 import struct
+import subprocess
 import sys
 import time
 
@@ -18,7 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import highlight  # noqa: E402
 
 print = functools.partial(print, flush=True)
-VERSION = 2
+VERSION = 3
 LMAX = 250              # longest line the client can edit
 NEAR = 250              # lines this far from the last request are forgotten
 MAX_LINES = 32000
@@ -27,21 +28,19 @@ LIST_ROWS = 22          # file list rows on the client's screen
 MAX_LIST = 5000
 UNSAVED = 0xFE          # the client's square mark
 
+AUTOSAVE_AFTER = 1.0    # seconds without typing
+
 
 async def git(folder, *args):
     """-> what it prints, or None if it fails"""
-    try:
-        p = await asyncio.create_subprocess_exec(
-            "git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", folder, *args,
-            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
-    except OSError:
-        return None
-    try:
-        out = os.fsdecode((await p.communicate())[0])
-    finally:
-        if p.returncode is None:
-            p.kill()
-    return None if p.returncode else out
+    def run():      # in a thread: asyncio's own subprocesses can hang when cancelled as they start
+        try:
+            p = subprocess.run(["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", folder, *args],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return None if p.returncode else os.fsdecode(p.stdout)
+    return await asyncio.get_running_loop().run_in_executor(None, run)
 
 
 async def git_status(folder):
@@ -90,6 +89,7 @@ class Doc:
 
     def __init__(self, path):
         self.path = path
+        self.timer = None       # for auto save
         self.load()
 
     def load(self):
@@ -256,6 +256,13 @@ class Session:
             self.top, self.listed = a[0] | a[1] << 8, None
             self.list()
             return
+        if kind == "P":
+            if a[0] != 0 or a[1] > 1:
+                raise ValueError("no such setting")
+            self.server.auto = bool(a[1])
+            for d in self.server.docs.values():         # auto save may be on now
+                self.server.edited(d)
+            return
         if kind == "E":
             self.enter(a[0] | a[1] << 8)
             self.info()
@@ -302,6 +309,7 @@ class Session:
             have[line:line + 2] = [b"?"]
         else:
             raise ValueError("unknown operation")
+        self.server.edited(doc)
         if not doc.dirty:
             doc.dirty = True
             self.list()
@@ -369,6 +377,38 @@ class Server:
         self.expanded = set()   # folders open in the file list, each ending in /
         self.current = None
         self.failures = 0
+        self.auto = False       # auto save; the client says
+
+    def edited(self, doc):
+        """auto save it once the typing stops"""
+        if doc.timer:
+            doc.timer.cancel()
+        doc.timer = asyncio.get_running_loop().call_later(AUTOSAVE_AFTER, self.autosave, doc)
+
+    def autosave(self, doc):
+        """-> False if there is still something unsaved. Nobody asked for this save, so
+        it leaves alone whatever else happened to the file; Ctrl-S can overwrite that."""
+        if not doc.dirty:
+            return True
+        if not self.auto:
+            return False
+        s, problem = self.current, None
+        if doc.stamp and not os.path.exists(doc.path):
+            problem = "Not auto saved: the file is gone from the PC. Ctrl-S restores it"
+        elif doc.changed_on_disk():
+            problem = "Not auto saved: it changed on the PC. Ctrl-S overwrites it"
+        else:
+            try:
+                doc.save()
+            except OSError as e:
+                problem = f"Not auto saved: {e.strerror}"
+        if s and s.doc is doc:
+            s.warned = s.warned or problem is not None
+            s.message(problem or "")
+        if s and s.doc and not problem:
+            s.poke.set()
+            s.list()
+        return not problem
 
     def tree(self):
         """-> [(path, depth)] of the file list; folders end in / and come first"""
@@ -453,14 +493,14 @@ async def main():
     code = o.code or f"{secrets.randbelow(10**6):06d}"
     server = Server(o.folder, code)
     srv = await asyncio.start_server(server.client, o.bind, o.port)
-    print(f"tscode-server: {server.root} on port {o.port}\nPairing code: {code}")
     stop = asyncio.Event()
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         asyncio.get_running_loop().add_signal_handler(sig, stop.set)
+    print(f"tscode-server: {server.root} on port {o.port}\nPairing code: {code}")
     await stop.wait()
     srv.close()
     for doc in server.docs.values():
-        if doc.dirty:
+        if not server.autosave(doc):
             doc.keep()
 
 
