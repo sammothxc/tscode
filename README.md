@@ -43,16 +43,18 @@ and type the pairing code the PC printed. `tscode -m` starts with shades instead
 |---|---|
 | F1 | Help |
 | F10, or Alt-F, E, V, G, R | Menus: arrows move, Enter chooses, Esc closes |
-| Ctrl-S | Save on the PC |
+| F2 | Settings |
+| Ctrl-S | Save on the PC, without waiting for auto save |
 | Ctrl-B | Go to the file list, showing it if hidden; from the list, hide it |
-| Ctrl-T | Next theme (color, shades, mono) |
 | Ctrl-Q | Quit |
 
 The bottom line shows the project's git branch (`*`: uncommitted changes), messages, the cursor position and the language.
 
+Auto save writes the file about a second after you stop typing. If the file was changed or deleted on the PC meanwhile it leaves that alone and says so; Ctrl-S overwrites it. Turn it off in the settings (F2). Settings are kept in `~/.tscode` on the ELKS machine, so they are the same whichever PC you connect to.
+
 In the file list, Enter opens a file, or opens and closes a folder; Left and Right do that for folders too, and Esc goes back to the text. The letter after a name is git's (`M` changed, `A` added, `?` not tracked) and a square means unsaved edits. You can switch files without saving first.
 
-Unsaved edits stay in the server so you can quit, reboot, or lose the connection and carry on. If the server is stopped it puts them beside the file, as `<file>.unsaved`. If the file changed on the PC meanwhile, saving warns first.
+Edits not yet saved stay in the server so you can quit, reboot, or lose the connection and carry on. If the server is stopped it puts them beside the file, as `<file>.unsaved`. If the file changed on the PC meanwhile, saving warns first.
 
 ## Security
 

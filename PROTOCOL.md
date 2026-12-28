@@ -14,6 +14,7 @@ One TCP connection on port 8088. Numbers are little-endian. Lines and columns co
 | `J` | line(2) | join the next line to this one |
 | `G` | line(2) count(1) | send me these lines |
 | `S` | | save |
+| `P` | 0 on(1) | auto save, 0 or 1; off until the client says. The first byte is for settings to come |
 | `L` | row(2) | send me the file list from this row on, and again when it changes |
 | `E` | id(2) | enter this row of the list: open the file, answered by `o` or `m`, or open or close the folder |
 
@@ -27,7 +28,7 @@ One TCP connection on port 8088. Numbers are little-endian. Lines and columns co
 | `x` | text | refused |
 | `t` | line(2) cut(1) n(1) text(n) colors | a line |
 | `c` | line(2) colors | new colors for a line |
-| `m` | unsaved(1) text | show this in the status bar |
+| `m` | unsaved(1) text | show this in the status bar; without text (after an auto save) only unsaved matters |
 | `i` | branch 0 language | for the status bar: sent on opening and when the branch changes. The branch ends in `*` with uncommitted changes and is empty without git |
 | `l` | rows(2) first(2), then for up to 22 rows: id(2) flags(1) mark(1) n(1) name(n) | the file list; rows counts all of it |
 | `a` | | nothing but seq |
