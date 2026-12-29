@@ -7,20 +7,19 @@ A code editor for [ELKS](https://github.com/ghaerr/elks) acting as a companion t
 This is an early version. Be aware that things may crash or not work as expected.
 
 > [!WARNING]
-> The server gives whoever connects a shell on your PC. Anyone who has the pairing code can run any command as you, and read, change or delete any of your files, not just the project's. The code and everything else is sent unencrypted, so anyone who can watch your network can pick it up. Use it only on a network you trust, never over the internet. If you do not want the terminal, start the server with `--no-terminal`: then it runs no commands for the client and opens only files inside the project folder.
+> The server gives whoever connects a shell on your PC. Anyone who has the pairing code can run any command as you, and read, change or delete any of your files, not just the project's. The code and everything else is sent unencrypted, so anyone who can watch your network can pick it up. Use it only on a network you trust, never over the internet. If you do not want the terminal, start the server with `--no-terminal`: then it runs no commands for the client, only shows what git says, and opens only files inside the project folder.
 
 ## Roadmap
 
 - Local file editing (`-l` <file>)
 - Code split view
 - Compile-on-PC then run-on-local functionality
-- Source control panel
 - Custom themes
 - Man page (lightweight usage only) and F1 Help Guide (in depth)
 
 ## Installing
 
-Download or copy `tscode-server` to the project folder on the PC, with `highlight.py` and `terminal.py` beside it.
+Download or copy `tscode-server` to the project folder on the PC, with `git.py`, `highlight.py` and `terminal.py` beside it.
 
 On the ELKS machine, with networking started:
 
@@ -44,9 +43,10 @@ and type the pairing code the PC printed. `tscode -m` starts with shades instead
 | F1 | Help |
 | F2 | Settings |
 | F3, F4 | Previous, next tab |
-| Alt-F, E, V, G, R | Menus: arrows move, Enter chooses, Esc closes; or press an item's highlighted letter |
+| Alt-F, E, V, R | Menus: arrows move, Enter chooses, Esc closes; or press an item's highlighted letter |
 | Alt-B | Go to the file list, showing it if hidden; from the list, hide it |
 | Alt-C | Go to the terminal, showing it if hidden; from the terminal, hide it |
+| Alt-G | Git panel, in the file list's place; from the panel, close it |
 | Alt-T | Back to the text, leaving the panels open |
 | Alt-S | Select: then move with any key, Esc stops |
 | Ctrl-F | Search panel, in the file list's place; from the panel, close it |
@@ -69,6 +69,8 @@ In the file list, Enter opens a file, or opens and closes a folder; Left and Rig
 The search panel looks in the open file or, with "All files" on, in the whole project: with unsaved edits, and without what git ignores. Capitals make no difference. Type, press Enter, and the arrows go through the matches; Enter goes to one, Esc goes back to the text and leaves the panel open. With "Replace" on, R replaces the match you are on and goes to the next, and "Replace all" does the lot. In files you have not opened, the change is saved at once, but opening one and pressing Ctrl-Z still takes it back.
 
 Typing over a selection replaces it. What you copy or cut is kept by the server, so it can go into another file, but it is not the PC's own clipboard. Undo goes back up to 1000 steps in each file, for as long as the server runs, and starts afresh if you load the PC's version of a file. ELKS sends the same codes for Ctrl with an arrow or movement key as for some letters: Ctrl-Right pastes, Ctrl-Left is Ctrl-T, Ctrl-Home is Ctrl-W and Ctrl-End is Ctrl-Q.
+
+The git panel shows what changed since the last commit. Space on a file stages it or takes it back, or all of them on a heading; Enter shows its changes in a tab; Backspace discards them, or deletes a new file, after asking; do not count on undoing that. With unsaved edits, staging, committing, pulling and switching ask whether to save them first or go to the file. Files with a merge conflict have to be settled and staged one by one before you can commit. Type a message and press the button to commit: what is staged, or everything if nothing is. When all is committed the button pushes, and when all is pushed it pulls. "More..." has push, pull and switching to another branch. For the rest, such as merging, use the terminal. If the PC does not know your login, git's question comes up on the bottom line. **What you type there, passwords too, crosses your network unencrypted**: better to log in once on the PC with a credential helper or an ssh agent, so it need not ask.
 
 The terminal is a shell on the PC, in the project folder. While you are in it every key without Alt goes to the program, so Ctrl-C, Ctrl-W, Esc and the function keys do what they do there. It goes on running while the panel is hidden or the connection is down; `exit` ends it. There is no scrolling back: use `less` for long output.
 
