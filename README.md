@@ -11,9 +11,6 @@ This is an early version. Be aware that things may crash or not work as expected
 
 ## Roadmap
 
-- Selection, copy, paste
-- Search
-- Undo, redo
 - Local file editing (`-l` <file>)
 - Code split view
 - Compile-on-PC then run-on-local functionality
@@ -51,6 +48,13 @@ and type the pairing code the PC printed. `tscode -m` starts with shades instead
 | Alt-B | Go to the file list, showing it if hidden; from the list, hide it |
 | Alt-C | Go to the terminal, showing it if hidden; from the terminal, hide it |
 | Alt-T | Back to the text, leaving the panels open |
+| Alt-S | Select: then move with any key, Esc stops |
+| Ctrl-F | Search panel, in the file list's place; from the panel, close it |
+| Ctrl-A | Select everything |
+| Ctrl-C, Ctrl-X, Ctrl-V | Copy, cut, paste |
+| Ctrl-Z, Ctrl-Y | Undo, redo |
+| Ctrl-/ | Turn the line or the selected lines into comments, or back |
+| Ctrl-G | Go to a line |
 | Ctrl-S | Save on the PC, without waiting for auto save |
 | Ctrl-T | New tab, choose a file for it in the list |
 | Ctrl-W | Close the tab |
@@ -61,6 +65,10 @@ The bottom line shows the project's git branch (`*`: uncommitted changes), messa
 Auto save writes the file about a second after you stop typing. If the open file changes on the PC, by a command in the terminal for example, you are asked whether to discard your version or overwrite the PC's; until you choose, nothing is saved. If it was deleted there, auto save leaves it at that and says so; Ctrl-S restores it. Turn it off in the settings (F2). Settings are kept in `~/.tscode` on the ELKS machine, so they are the same whichever PC you connect to.
 
 In the file list, Enter opens a file, or opens and closes a folder; Left and Right do that for folders too, and Esc goes back to the text. The letter after a name is git's (`M` changed, `A` added, `?` not tracked) and a square means unsaved edits. A file opens in a new tab, or in the current one if that is empty; if it already has a tab, that one is shown. Each tab, up to 10, remembers where you were. You can switch or close tabs without saving first.
+
+The search panel looks in the open file or, with "All files" on, in the whole project: with unsaved edits, and without what git ignores. Capitals make no difference. Type, press Enter, and the arrows go through the matches; Enter goes to one, Esc goes back to the text and leaves the panel open. With "Replace" on, R replaces the match you are on and goes to the next, and "Replace all" does the lot. In files you have not opened, the change is saved at once, but opening one and pressing Ctrl-Z still takes it back.
+
+Typing over a selection replaces it. What you copy or cut is kept by the server, so it can go into another file, but it is not the PC's own clipboard. Undo goes back up to 1000 steps in each file, for as long as the server runs, and starts afresh if you load the PC's version of a file. ELKS sends the same codes for Ctrl with an arrow or movement key as for some letters: Ctrl-Right pastes, Ctrl-Left is Ctrl-T, Ctrl-Home is Ctrl-W and Ctrl-End is Ctrl-Q.
 
 The terminal is a shell on the PC, in the project folder. While you are in it every key without Alt goes to the program, so Ctrl-C, Ctrl-W, Esc and the function keys do what they do there. It goes on running while the panel is hidden or the connection is down; `exit` ends it. There is no scrolling back: use `less` for long output.
 
