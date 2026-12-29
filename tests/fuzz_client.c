@@ -99,7 +99,7 @@ int main(int c, char **v)
     f = fopen(v[5], "r"); while (fgets(line, sizeof line, f)) { line[strcspn(line, "\n")] = 0; T[N++] = strdup(line); } T[N++] = strdup(""); fclose(f);
     fd = socket(AF_INET, SOCK_STREAM, 0); memset(&a, 0, sizeof a); a.sin_family = AF_INET; a.sin_port = htons(atoi(v[3])); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (connect(fd, (void *)&a, sizeof a)) die("connect");
-    n = sprintf(hello + 3, "123456") + 3; hello[1] = 'H'; hello[2] = 7; hello[n++] = 0; n += sprintf(hello + n, "%s", v[4]); hello[0] = n; if (write(fd, hello, n) != n) die("hello");
+    n = sprintf(hello + 3, "123456") + 3; hello[1] = 'H'; hello[2] = 8; hello[n++] = 0; n += sprintf(hello + n, "%s", v[4]); hello[0] = n; if (write(fd, hello, n) != n) die("hello");
     while (!opened) pump(1000);
     core_ask('P', 1 << 8); core_ask('L', 0); while (!idother || !idthis) pump(1000);
     for (i = 0; i < steps; i++) {

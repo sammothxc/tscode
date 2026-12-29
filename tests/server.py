@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """What the server must refuse and what it must never lose."""
-import os, signal, socket, struct, subprocess, sys, tempfile, time
+import atexit, os, signal, socket, struct, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 top = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 root = tempfile.mkdtemp(prefix="tscode-server-"); proj = root + "/proj"; os.mkdir(proj)
@@ -11,12 +11,13 @@ put(proj + "/dos.txt", b"one\r\ntwo\r\n"); put(proj + "/a.c", b"int a;\n"); os.c
 class Srv:
     def __init__(self, port, *more):
         self.port = port; self.p = subprocess.Popen([top + "/tscode-server", "-b", "127.0.0.1", "-p", str(port), "-c", "123456", *more, proj], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        atexit.register(self.p.terminate)
         self.p.stdout.readline(); self.p.stdout.readline()
     def stop(self): self.p.send_signal(signal.SIGINT); return self.p.communicate(timeout=10)[0]
 class C:
     def __init__(self, s, path, code=b"123456"):
         self.s = socket.create_connection(("127.0.0.1", s.port), 15); self.f = self.s.makefile("rb")
-        self.op(b"H", b"\7" + code + b"\0" + path); self.first = self.msg()
+        self.op(b"H", b"\10" + code + b"\0" + path); self.first = self.msg()
     def op(self, k, a=b""): self.s.sendall(bytes([len(a) + 2]) + k + a)
     def msg(self):
         h = self.f.read(2)

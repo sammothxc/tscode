@@ -9,6 +9,7 @@ test:
 	python3 tests/terminal.py
 	python3 tests/server.py
 	python3 tests/edit.py
+	python3 tests/git_panel.py
 	python3 tests/fuzz.py
 
 clean:
