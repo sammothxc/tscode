@@ -16,7 +16,7 @@ class Srv:
 class C:
     def __init__(self, s, path, code=b"123456"):
         self.s = socket.create_connection(("127.0.0.1", s.port), 15); self.f = self.s.makefile("rb")
-        self.op(b"H", b"\6" + code + b"\0" + path); self.first = self.msg()
+        self.op(b"H", b"\7" + code + b"\0" + path); self.first = self.msg()
     def op(self, k, a=b""): self.s.sendall(bytes([len(a) + 2]) + k + a)
     def msg(self):
         h = self.f.read(2)

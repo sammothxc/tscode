@@ -8,6 +8,7 @@ tscode: tscode.c core.c core.h
 test:
 	python3 tests/terminal.py
 	python3 tests/server.py
+	python3 tests/edit.py
 	python3 tests/fuzz.py
 
 clean:
