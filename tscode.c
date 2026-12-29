@@ -24,7 +24,7 @@
 #include <arpa/inet.h>
 #include "core.h"
 
-#define VERSION  7
+#define VERSION  8
 #define PORT     8088
 #define COLS     80
 #define ROWS     25
@@ -44,7 +44,8 @@
 #define BIOS(o)     (*(volatile unsigned char __far *)MK_FP(0x40, o))
 
 enum { K_UP = 256, K_DOWN, K_LEFT, K_RIGHT, K_HOME, K_END, K_PGUP, K_PGDN, K_INS,
-       K_F1, K_F2, K_F3, K_F4, K_F12 = K_F1 + 11 };
+       K_F1, K_F2, K_F3, K_F4, K_F12 = K_F1 + 11,
+       K_PUSH = 1024, K_PULL, K_SWITCH };       /* chosen in the git panel's menu */
 #define CTRL(c) ((c) & 31)
 #define ALT(c)  (512 + (c))
 #define ESC     27
@@ -57,6 +58,11 @@ static const unsigned char themes[3][S_COUNT] = {
     { 0x07,0x0F,0x07,0x08,0x07,0x0F,0x07,0x0F, 0x70,0x0F,0x08,0x0F,0x70,0x70, 0x7F,0x70 },   /* shades */
     { 0x07,0x0F,0x07,0x07,0x07,0x0F,0x07,0x01, 0x70,0x0F,0x07,0x0F,0x70,0x70, 0x78,0x70 },   /* MDA: 1 is underlined */
 };
+/* the same for a tab with changes: plain, added, removed, where */
+static const unsigned char diffs[3][8] = {
+    { 0x07,0x0A,0x0C,0x0B }, { 0x07,0x0F,0x08,0x70 }, { 0x07,0x0F,0x07,0x70 },
+};
+static int fixed;               /* the tab on screen has changes in it, not a file: read only */
 static const char *const theme_names[3] = { "Color", "Shades", "Mono" };
 static const unsigned char *th;
 static int theme;
@@ -85,7 +91,7 @@ static unsigned ay, ax;
 #define EOL 255                 /* as a column: the end of the line, however long */
 
 /* ---- search: a side panel in the file list's place. The PC searches and keeps the matches ---- */
-enum { FILES, SEARCH };
+enum { FILES, SEARCH, GIT };
 static int side;                /* what the side panel shows */
 static int under;               /* its width before the search took its place */
 enum { I_FIND, I_SCOPE, I_REPLACE, I_WITH, I_ALL, I_HITS };
@@ -100,6 +106,28 @@ static unsigned htop, hsel, htotal, hcount;
 static int hask, hshow, hjump;  /* rows need asking for; show the match when they come; go to the one the PC picks */
 static int landing;             /* a match to go to when its file is here */
 static unsigned landline, landcol;
+
+#define ASKW     52
+/* ---- git: a side panel too. The PC runs it and says what the button is for ---- */
+enum { B_NONE, B_COMMIT, B_ALL, B_PUSH, B_PULL, B_BUSY };
+enum { G_TEXT, G_BUTTON, G_MORE, G_ROWS };
+enum { GK_TITLE, GK_STAGED, GK_CHANGED, GK_BRANCH };
+static int gitem;               /* the part of it that has the keys */
+static int button, gcount;
+static struct { unsigned id; unsigned char kind, mark; char name[16]; } gits[ROWS];
+static unsigned gtop, gsel, gtotal;
+static int gask;                /* rows need asking for */
+static int gpick;               /* go to the list of branches when it comes */
+#define GTOP  (FTOP + 4)
+#define GROWS (BOTTOM - GTOP)
+static char message_[73];       /* for the commit */
+static int dropping, dropyes;   /* asks: 1 whether to discard a file's changes, 2 to save before dropwhat */
+static int dropwhat;
+static unsigned dropid, dropfile;
+static int dropnew;
+static char dropname[ASKW - 3], dropwhy[ASKW - 3];
+static int question;            /* git asks something: 1, or 2 for a password */
+static char asked[30], answer[121];
 
 /* ---- text typed in a box ---- */
 static int prompt;              /* go to line, on the bottom line */
@@ -140,14 +168,16 @@ static int interm, tack;        /* keys go to it; the PC waits to hear that we h
 static int trow, tcol;          /* its cursor */
 
 /* ---- menus: choosing an item is the same as pressing its key ---- */
-#define MENUS    5
+#define MENUS    4
+#define MORE     MENUS          /* not in the bar: the git panel's */
+#define MENUY    (menu == MORE ? FTOP + G_MORE + 1 : 1)
 #define MENUW    20             /* width of an open menu */
 #define MENUROWS 11              /* most items in one */
 static const struct menu {
     const char *title;
     unsigned char x, n;         /* screen column, items */
     struct { const char *text; int key; char hot; } item[MENUROWS];  /* hot: the letter that picks it */
-} menus[MENUS] = {
+} menus[MENUS + 1] = {
     { " File ",  0, 5, { { " New tab        ^T", CTRL('T'), 'N' }, { " Close tab      ^W", CTRL('W'), 'C' },
                       { " Save           ^S", CTRL('S'), 'S' }, { " Settings       F2", K_F2, 'e' },
                       { " Quit           ^Q", CTRL('Q'), 'Q' } } },
@@ -156,14 +186,14 @@ static const struct menu {
                       { " Paste          ^V", CTRL('V'), 'P' }, { " Select      Alt-S", ALT('S'), 'S' },
                       { " Select all     ^A", CTRL('A'), 'a' }, { " Find, replace  ^F", CTRL('F'), 'F' },
                       { " Go to line     ^G", CTRL('G'), 'G' }, { " Comment lines  ^/", CTRL('/'), 'm' } } },
-    { " View ", 12, 7, { { " File list   Alt-B", ALT('B'), 'F' }, { " Search     Ctrl-F", CTRL('F'), 'S' },
-                      { " Terminal    Alt-C", ALT('C'), 'T' },
+    { " View ", 12, 8, { { " File list   Alt-B", ALT('B'), 'F' }, { " Search     Ctrl-F", CTRL('F'), 'S' },
+                      { " Git         Alt-G", ALT('G'), 'G' }, { " Terminal    Alt-C", ALT('C'), 'T' },
                       { " Text        Alt-T", ALT('T'), 'x' }, { " Next tab       F4", K_F4, 'N' },
                       { " Previous tab   F3", K_F3, 'P' }, { " Help           F1", K_F1, 'H' } } },
-    { " Git ",  18, 0 },
-    { " Run ",  23, 0 },
+    { " Run ",  18, 0 },
+    { "", 1, 3, { { " Push", K_PUSH, 'P' }, { " Pull", K_PULL, 'l' }, { " Switch branch", K_SWITCH, 'S' } } },
 };
-#define MENUEND  28             /* the file name goes right of this */
+#define MENUEND  23             /* the file name goes right of this */
 static int menu = -1, sel;      /* open menu or -1, item in it */
 
 /* ---- the file changed on the PC: which version stays? ---- */
@@ -171,7 +201,6 @@ static int asking;
 static int choice;              /* 0 discard, 1 overwrite; -1 at first, so a stray Enter does nothing */
 #define ASKROW   9
 #define ASKCOL   14
-#define ASKW     52
 
 /* ---- settings: kept in ~/.tscode on this machine ---- */
 static int autosave = 1;        /* the PC does it, and is told when we connect */
@@ -286,7 +315,7 @@ static void draw_line(int row)
         unsigned char *t = w->p, *c = w->p + w->cap;
         for (i = 0; i < w->n && x < end; i++) {
             int in = i >= from && i < to;
-            unsigned a = in ? mark : (unsigned)th[c[i]] << 8;
+            unsigned a = in ? mark : (unsigned)(fixed ? diffs[theme] : th)[c[i]] << 8;
             if (t[i] == '\t') {
                 do { if (x >= left) *v++ = in ? mark | ' ' : blank; x++; } while (x % TABW && x < end);
             } else {
@@ -385,6 +414,50 @@ static void draw_search(int row)
     put_text(row, 0, s, PANEL - 1, here ? th[S_BAR] : a);
 }
 
+static void draw_git(int row)
+{
+    char s[PANEL + 8];
+    int r = row - FTOP, here = infiles && gitem == r, a = th[0], i;
+    put_text(row, PANEL - 1, "\263", 1, th[S_NUM]);
+    s[0] = 0;
+    if (r < 0) { strcpy(s, " GIT"); a = th[S_CURNUM]; }
+    else if (r == G_TEXT) { box(row, message_, "Commit message...", here); return; }
+    else if (r == G_BUTTON) {
+        static const char *const text[] = { "Nothing to do", "Commit", "Commit all", "Push", "Pull", "Working..." };
+        sprintf(s, gcount && button != B_BUSY ? " %s (%u)" : " %s", text[button], (unsigned)gcount);
+        if (button) a = th[S_CURNUM];
+    } else if (r == G_MORE) strcpy(s, " More...");
+    else if (row < GTOP) here = 0;
+    else {
+        i = row - GTOP;
+        here = infiles && gitem == G_ROWS && gtop + i == gsel;
+        if (gits[i].id && gits[i].kind == GK_TITLE) { sprintf(s, " %s", gits[i].name); a = th[S_CURNUM]; }
+        else if (gits[i].id) {
+            sprintf(s, "  %-16s%c", gits[i].name, gits[i].mark);
+            if (gits[i].id == tab[cur].id) { s[0] = 0x10; a = th[S_CURNUM]; }
+        }
+    }
+    put_text(row, 0, s, PANEL - 1, here ? th[S_BAR] : a);
+}
+
+static int question_shown(void)
+{
+    return question && infiles && side == GIT && !prompt && !help && !dropping && setting < 0 && menu < 0;
+}
+
+static void draw_question(void)
+{
+    char s[24];
+    int a = th[S_STATUS], n = strlen(answer), x = strlen(asked) + 2;
+    if (n > 21) n = 21;
+    if (question == 2) { memset(s, '*', n); s[n] = 0; }
+    else strcpy(s, shown(answer, 22));
+    put_text(ROWS - 1, 0, "", COLS, a);
+    put_text(ROWS - 1, 1, asked, x - 2, a);
+    put_text(ROWS - 1, x, s, 22, th[S_SEL]);
+    put_text(ROWS - 1, x + 23, question == 2 ? "Not encrypted! Esc cancels" : "Esc cancels", COLS - x - 23, a);
+}
+
 static void draw_bar(void)
 {
     int i, n = strlen(name), room = COLS - MENUEND - 4;
@@ -425,12 +498,12 @@ static void draw_menu(void)
 {
     const struct menu *m = &menus[menu];
     int i;
-    if (!m->n) put_text(1, m->x, " Nothing here yet", MENUW, th[S_BAR]);
+    if (!m->n) put_text(MENUY, m->x, " Nothing here yet", MENUW, th[S_BAR]);
     for (i = 0; i < m->n; i++) {
         const char *s = m->item[i].text;
         int at = strchr(s, m->item[i].hot) - s;
-        put_text(1 + i, m->x, s, MENUW, th[i == sel ? S_SEL : S_BAR]);
-        if (i != sel) put_text(1 + i, m->x + at, s + at, 1, th[S_HOT]);
+        put_text(MENUY + i, m->x, s, MENUW, th[i == sel ? S_SEL : S_BAR]);
+        if (i != sel) put_text(MENUY + i, m->x + at, s + at, 1, th[S_HOT]);
     }
 }
 
@@ -462,6 +535,7 @@ static void draw_help(void)
         "  Alt      and a red or bright letter: menus",
         "  Alt-B    File list: go to it, or hide it",
         "  Alt-C    Terminal: go to it, or hide it",
+        "  Alt-G    Git: commit, push, pull",
         "  Alt-T    Back to the text",
         "  Ctrl-T   New tab",
         "  Ctrl-W   Close the tab",
@@ -479,7 +553,7 @@ static void draw_help(void)
         "  Press any key",
     };
     int i;
-    for (i = 0; i < 20; i++) put_text(3 + i, 16, text[i], 48, th[S_BOX]);
+    for (i = 0; i < 21; i++) put_text(2 + i, 16, text[i], 48, th[S_BOX]);
 }
 
 static void draw_settings(void)
@@ -500,7 +574,7 @@ static void draw_settings(void)
 /* not while the keys go to the terminal, or are for something else on top */
 static int ask_shown(void)
 {
-    return asking && !interm && !prompt && !help && setting < 0 && menu < 0;
+    return asking && !dropping && !interm && !prompt && !help && setting < 0 && menu < 0;
 }
 
 static void draw_ask(void)
@@ -517,6 +591,26 @@ static void draw_ask(void)
     put_text(ASKROW + 3, ASKCOL, "  Arrows and Enter choose, Esc decides later", ASKW, a);
 }
 
+static void draw_drop(void)
+{
+    static const char *const text[3][2] = { { "  Keep them", "  Discard them" }, { "  Keep it", "  Delete it" },
+                                            { "", "  Go to the file" } };
+    char s[ASKW + 1];
+    int i, a = th[S_BOX], t = dropping == 2 ? 2 : dropnew;
+    sprintf(s, t == 2 ? "  %s" : t ? "  Delete the new file %s?" : "  Discard the changes in %s?", dropname);
+    put_text(ASKROW - 3, ASKCOL, s, ASKW, a);
+    put_text(ASKROW - 2, ASKCOL, "  This cannot be undone", ASKW, a);
+    if (t == 2) put_text(ASKROW - 2, ASKCOL + 2, dropwhy, ASKW - 2, a);
+    put_text(ASKROW - 1, ASKCOL, "", ASKW, a);
+    for (i = 0; i < 2; i++) put_text(ASKROW + i, ASKCOL, text[t][i], ASKW, i == dropyes ? th[S_SEL] : a);
+    if (t == 2) {
+        sprintf(s, "  Save and %s", dropwhat == 1 ? "stage" : dropwhat == 3 ? "commit" : dropwhat == 5 ? "pull" : "switch");
+        put_text(ASKROW, ASKCOL, s, ASKW, dropyes ? a : th[S_SEL]);
+    }
+    put_text(ASKROW + 2, ASKCOL, "", ASKW, a);
+    put_text(ASKROW + 3, ASKCOL, t == 2 ? "  Arrows and Enter choose, Esc cancels" : "  Arrows and Enter choose, Esc keeps", ASKW, a);
+}
+
 static void draw(void)
 {
     int r, x, y;
@@ -526,17 +620,18 @@ static void draw(void)
     if (stale[0]) draw_bar();
     if (stale[1]) draw_tabs();
     for (r = 1; r < BOTTOM; r++) {
-        if (panel && fstale[r]) { if (side == SEARCH) draw_search(r); else draw_file(r); }
+        if (panel && fstale[r]) { if (side == SEARCH) draw_search(r); else if (side == GIT) draw_git(r); else draw_file(r); }
         if (r >= TOP && stale[r]) draw_line(r);
     }
     if (termh) for (r = 0; r <= TERMROWS; r++) if (tstale[r]) draw_term(r);
-    if (stale[ROWS - 1]) { if (prompt) draw_prompt(); else draw_status(); }
+    if (stale[ROWS - 1]) { if (prompt) draw_prompt(); else if (question_shown()) draw_question(); else draw_status(); }
     memset(tstale, 0, sizeof(tstale));
     memset(stale, 0, ROWS);
     memset(fstale, 0, ROWS);
     if (help) draw_help();
     if (setting >= 0) draw_settings();
     if (ask_shown()) draw_ask();
+    if (dropping) draw_drop();
     if (menu >= 0) draw_menu();
 
     w = core_line(cy);
@@ -548,11 +643,17 @@ static void draw(void)
         if (item == I_FIND) x += strlen(shown(seek, PANEL - 3));
         else if (item == I_WITH) x += strlen(shown(with, PANEL - 3));
     }
+    if (infiles && side == GIT) {
+        y = gitem == G_ROWS ? GTOP + gsel - gtop : FTOP + gitem;
+        x = gitem == G_TEXT ? 1 + strlen(shown(message_, PANEL - 3)) : 1;
+    }
+    if (question_shown()) { x = strlen(asked) + 2 + (strlen(answer) > 21 ? 21 : strlen(answer)); y = ROWS - 1; }
     if (interm) { x = tcol; y = BOTTOM + 1 + trow; }
     if (prompt) { x = 13 + strlen(where); y = ROWS - 1; }
     if (ask_shown()) { x = ASKCOL + 1; y = choice < 0 ? ASKROW - 3 : ASKROW + choice; }
+    if (dropping) { x = ASKCOL + 1; y = ASKROW + dropyes; }
     if (setting >= 0) { x = SETCOL + 1; y = SETROW + setting; }
-    if (menu >= 0) { x = menus[menu].x; y = 1 + sel; }
+    if (menu >= 0) { x = menus[menu].x; y = MENUY + sel; }
     if (x != curx || y != cury) {
         sprintf(out, "\033[%d;%dH", y + 1, x + 1);
         write(1, out, strlen(out));
@@ -625,6 +726,7 @@ static void edited(int ok, unsigned oldy)
     if (!ok) {
         Line *w = core_line(cy);
         say(!online ? "The connection is gone: read only" : !w ? "Still loading this line"
+            : fixed ? "These are the changes, not the file: read only"
             : w->flags & F_LONG ? "This line is too long to edit here" : "Cannot do that right now");
         return;
     }
@@ -877,9 +979,16 @@ static void hit_rows(unsigned char *p, unsigned len)
     hjump = 0;
 }
 
+/* the panel goes: the PC need not keep it up to date */
+static void leave_git(void)
+{
+    if (side == GIT && online) core_ask('I', NOROW);
+}
+
 static void open_search(void)
 {
     Line *w = core_line(cy);
+    leave_git();
     if (side == SEARCH && infiles) {            /* from it: back to what was here */
         side = FILES;
         panel = blank ? PANEL : under;
@@ -980,6 +1089,202 @@ static int search_key(int k)
     return everywhere(k) ? k : 0;
 }
 
+/* ---- git panel ---- */
+
+static void to_gitem(int i)
+{
+    gitem = i;
+    fresh = 0;
+    say(i == G_TEXT ? "What did you change? Then Enter" : i == G_BUTTON || i == G_MORE ? "" :
+        gits[0].kind == GK_TITLE && gits[1].kind == GK_BRANCH ? "Enter switches to it, Esc goes back" : "Space stages, Enter shows it, Backspace discards");
+    redraw_side();
+}
+
+static void git_go(int to)
+{
+    int n = GROWS;
+    if (to >= (int)gtotal) to = gtotal - 1;
+    if (to < 0) to = 0;
+    gsel = to;
+    redraw_side();
+    if (gsel >= gtop && gsel < gtop + n) return;
+    to = gsel - n / 2;
+    if (to > (int)gtotal - n) to = gtotal - n;
+    gtop = to < 0 ? 0 : to;
+    memset(gits, 0, sizeof(gits));
+    gask = 1;
+}
+
+/* from the PC: committed button count(2) rows(2) first(2), then id(2) kind mark n text(n) */
+static void git_rows(unsigned char *p, unsigned len)
+{
+    unsigned char *end = p + len;
+    unsigned i, n;
+    if (len < 8) return;
+    if (p[0] & 1) message_[0] = 0;
+    if (p[0] & 2) { gtop = gsel = 0; gask = 1; }        /* another list. Ask, as a scroll may be on its way */
+    button = p[1] <= B_BUSY ? p[1] : B_NONE;
+    gcount = p[2] | p[3] << 8;
+    gtotal = p[4] | p[5] << 8;
+    n = p[6] | p[7] << 8;
+    redraw_side();
+    if (n != gtop) { git_go(gsel); return; }
+    p += 8;
+    memset(gits, 0, sizeof(gits));
+    for (i = 0; i < ROWS && p + 5 <= end; i++) {
+        n = p[4];
+        if (n > sizeof(gits[0].name) - 1 || p + 5 + n > end) break;
+        gits[i].id = p[0] | p[1] << 8;
+        gits[i].kind = p[2]; gits[i].mark = p[3];
+        memcpy(gits[i].name, p + 5, n);
+        p += 5 + n;
+    }
+    if (gitem == G_ROWS && !gtotal) gitem = G_BUTTON;
+    if (gpick && gits[1].kind == GK_BRANCH) {
+        gpick = 0;
+        gsel = 1;
+        if (side == GIT && infiles) to_gitem(G_ROWS);
+    }
+    git_go(gsel);
+}
+
+static void toggle_git(void)
+{
+    if (side == GIT && infiles) {
+        leave_git();
+        side = FILES;
+        panel = blank ? PANEL : under;
+        focus_files(blank);
+        say("");
+    } else {
+        if (side == FILES) under = panel;
+        if (side != GIT) { gtop = gsel = 0; memset(gits, 0, sizeof(gits)); }
+        side = GIT;
+        panel = PANEL;
+        gask = 1;
+        focus_files(1);
+        to_gitem(G_TEXT);
+    }
+    moved(cy);
+    redraw_all();
+}
+
+/* what: 1 stage or not, 3 commit, 4 push, 5 pull, 6 list the branches, 7 switch, 8 no branches.
+   save: unsaved edits first */
+static void git_send(int what, unsigned id, int save)
+{
+    unsigned char a[2 + sizeof(message_)];
+    int n = 0;
+    if (save) a[n++] = 9;
+    a[n++] = what;
+    if (what == 3) { strcpy((char *)a + n, message_); n += strlen(message_); }
+    else if (id) { two(a + n, id); n += 2; }
+    if (!online || !core_put('X', a, n)) say(online ? "Cannot do that right now" : "The connection is gone");
+}
+
+static void git_do(int what, unsigned id) { git_send(what, id, 0); }
+
+static void git_menu_key(int k)
+{
+    if (k == K_SWITCH) { gsel = gtop = 0; gpick = gask = 1; }
+    git_do(k == K_PUSH ? 4 : k == K_PULL ? 5 : 6, 0);
+}
+
+static void drop_key(int k)
+{
+    unsigned char a[3];
+    int what = dropping;
+    if (k == K_UP || k == K_DOWN) { dropyes = !dropyes; return; }
+    if (k != ESC && k != '\r' && k != '\n') return;
+    dropping = 0;
+    redraw_all();
+    if (what == 2) {
+        if (k == ESC) say("Cancelled");
+        else if (!dropyes) git_send(dropwhat, dropid, 1);
+        else { choose(dropfile, ""); focus_files(0); }
+        return;
+    }
+    if (k == ESC || !dropyes) return;
+    a[0] = 2; two(a + 1, dropid);
+    ask_edit('X', a, 3);
+}
+
+/* an answer for git; returns the key if it is for something else */
+static int question_key(int k)
+{
+    unsigned char a[1 + sizeof(answer)];
+    int n = strlen(answer);
+    stale[ROWS - 1] = 1;
+    if (k == '\r' || k == '\n' || k == ESC) {
+        a[0] = k != ESC;
+        memcpy(a + 1, answer, n);
+        if (!online || !core_put('Q', a, k == ESC ? 1 : 1 + n)) { say("Cannot do that right now"); return 0; }
+        memset(a, 0, sizeof(a));
+        memset(answer, 0, sizeof(answer));
+        question = 0;
+        say(k == ESC ? "Cancelled" : "Working...");
+        return 0;
+    }
+    if (k >= ALT('A') || k == CTRL('Q')) return k;
+    fresh = 0;
+    typed(answer, sizeof(answer) - 1, k);
+    return 0;
+}
+
+static void git_step(int d)
+{
+    if (gitem == G_ROWS) { if (d < 0 && !gsel) to_gitem(G_MORE); else { git_go(gsel + d); } }
+    else if (gitem + d >= G_TEXT && (gitem + d < G_ROWS || gtotal)) to_gitem(gitem + d);
+}
+
+static void show_menu(int m);
+
+static int git_key(int k)
+{
+    unsigned i = gsel - gtop, id = i < ROWS ? gits[i].id : 0;
+    int kind = id ? gits[i].kind : GK_TITLE;
+    switch (k) {
+    case ESC:
+        if (gitem == G_ROWS && gits[0].id && (kind == GK_BRANCH || gits[1].kind == GK_BRANCH)) { gsel = gtop = 0; gask = 1; to_gitem(G_MORE); git_do(8, 0); return 0; }
+        focus_files(0);
+        say("");
+        return 0;
+    case K_UP: git_step(-1); return 0;
+    case K_DOWN: git_step(1); return 0;
+    case '\t': if (gitem == G_ROWS) to_gitem(G_TEXT); else git_step(1); return 0;
+    case K_PGUP: if (gitem == G_ROWS) git_go((int)gsel - (GROWS - 1)); return 0;
+    case K_PGDN: if (gitem == G_ROWS) git_go(gsel + GROWS - 1); return 0;
+    case K_HOME: if (gitem == G_ROWS) git_go(0); return 0;
+    case K_END: if (gitem == G_ROWS) git_go(gtotal - 1); return 0;
+    }
+    if (gitem == G_TEXT) {
+        if (typed(message_, sizeof(message_) - 1, k)) { redraw_side(); return 0; }
+        if (k == '\r' || k == '\n') to_gitem(G_BUTTON);
+    } else if (gitem == G_BUTTON && (k == '\r' || k == '\n' || k == ' ')) {
+        if (button == B_COMMIT || button == B_ALL) {
+            const char *s = message_;
+            while (*s == ' ') s++;
+            if (!*s) { to_gitem(G_TEXT); say("Type what you changed first"); }
+            else { git_do(3, 0); say("Committing..."); }
+        } else if (button == B_PUSH || button == B_PULL) git_do(button == B_PUSH ? 4 : 5, 0);
+        else say(button == B_BUSY ? "Git is still busy" : "There is nothing to commit, push or pull");
+        return 0;
+    } else if (gitem == G_MORE && (k == '\r' || k == '\n' || k == ' ')) { show_menu(MORE); return 0; }
+    else if (gitem == G_ROWS && id) {
+        if (k == ' ' && kind != GK_BRANCH) git_do(1, id);
+        else if ((k == '\r' || k == '\n') && kind == GK_BRANCH) git_do(7, id);
+        else if ((k == '\r' || k == '\n') && kind != GK_TITLE) choose(id, "");
+        else if ((k == 8 || k == 127) && kind == GK_CHANGED) {
+            dropping = 1;
+            dropyes = 0;
+            dropid = id;
+            dropnew = gits[i].mark == '?';
+            strcpy(dropname, gits[i].name);
+        } else if ((k == 8 || k == 127) && kind == GK_STAGED) say("It is staged. Space takes it back first");
+    }
+    return everywhere(k) ? k : 0;
+}
+
 /* the keys of the Edit menu; 0 if it is not one */
 static int edit_key(int k)
 {
@@ -990,7 +1295,7 @@ static int edit_key(int k)
     }
     if (k == CTRL('F')) { open_search(); return 1; }
     if (blank) { say("This tab is empty. Alt-B, then choose a file"); return 1; }
-    if (infiles && side == SEARCH && (k == CTRL('X') || k == CTRL('C') || k == CTRL('V'))) {
+    if (infiles && side != FILES && (k == CTRL('X') || k == CTRL('C') || k == CTRL('V'))) {
         say("That works in the text. Esc goes there");
         return 1;
     }
@@ -1082,6 +1387,7 @@ static void focus_files(int on)
 {
     infiles = on;
     interm = 0;
+    stale[ROWS - 1] = 1;
     tstale[0] = 1;
     memset(fstale + FTOP, 1, FROWS);
 }
@@ -1129,7 +1435,9 @@ static void go_blank(void)
     cy = cx = want = top = left = 0;
     name[0] = 0;
     blank = 1;
+    leave_git();
     side = FILES;
+    fixed = 0;
     marked = M_NONE;
     settle = 0;
     asking = 0;
@@ -1253,7 +1561,8 @@ static int file_key(int k)
 /* to the list, showing it if needed; from the list, hide it */
 static void toggle_files(void)
 {
-    if (side == SEARCH) { side = FILES; infiles = 0; }
+    leave_git();
+    if (side != FILES) { side = FILES; infiles = 0; }
     panel = infiles ? 0 : PANEL;
     focus_files(!infiles);
     moved(cy);
@@ -1270,6 +1579,7 @@ static void size_term(int h)
     moved(cy);
     file_go(fsel);
     hits_go(hsel);
+    if (side == GIT) git_go(gsel);
     redraw_all();
 }
 
@@ -1411,8 +1721,8 @@ static int menu_key(int k)
     const struct menu *m = &menus[menu];
     int i;
     switch (k) {
-    case K_LEFT: show_menu((menu + MENUS - 1) % MENUS); return 0;
-    case K_RIGHT: show_menu((menu + 1) % MENUS); return 0;
+    case K_LEFT: if (menu < MENUS) show_menu((menu + MENUS - 1) % MENUS); return 0;
+    case K_RIGHT: if (menu < MENUS) show_menu((menu + 1) % MENUS); return 0;
     case K_UP: if (m->n) sel = (sel + m->n - 1) % m->n; return 0;
     case K_DOWN: if (m->n) sel = (sel + 1) % m->n; return 0;
     case ESC: show_menu(-1); return 0;
@@ -1438,14 +1748,18 @@ static int do_key(int k)
 
     if (help) { help = 0; redraw_all(); return 0; }
     if (setting >= 0) { settings_key(k); return 0; }
+    if (dropping) { drop_key(k); return 0; }
     if (ask_shown()) { ask_key(k); return 0; }
+    if (question_shown() && !(k = question_key(k))) return 0;
     if (prompt && !(k = prompt_key(k))) return 0;
     for (i = 0; i < MENUS; i++)
         if (k == ALT(menus[i].title[1])) { show_menu(i); return 0; }
     if (menu >= 0) { if (!(k = menu_key(k))) return 0; }
     else if (interm && k < ALT('A')) { term_key(k); return 0; }     /* all but Alt is for the program */
+    if (k >= K_PUSH) { git_menu_key(k); return 0; }
+    if (k == ALT('G')) { toggle_git(); return 0; }
     if (edit_key(k)) return 0;
-    if (infiles && !(k = side == SEARCH ? search_key(k) : file_key(k))) return 0;
+    if (infiles && !(k = side == SEARCH ? search_key(k) : side == GIT ? git_key(k) : file_key(k))) return 0;
     if (blank && !everywhere(k)) { say("This tab is empty. Alt-B, then choose a file"); return 0; }
     return text_key(k);
 }
@@ -1584,7 +1898,7 @@ static void message(int type, uint16_t seq, unsigned char *p, unsigned len)
         marked = M_NONE;
         settle = 1;
         prev = -1;
-        t->dirty = p[2]; tabs = p[3];
+        t->dirty = p[2] & 1; fixed = p[2] >> 1; tabs = p[3];
         t->id = loaded = p[4] | p[5] << 8;
         len -= 6;
         if (len > sizeof(name) - 1) len = sizeof(name) - 1;
@@ -1636,6 +1950,37 @@ static void message(int type, uint16_t seq, unsigned char *p, unsigned len)
         jump(p[6] | p[7] << 8, p[8]);
         if (t->dirty != p[9]) { t->dirty = p[9]; redraw_tabs(); }
         break;
+    case 'g':
+        core_msg(type, seq, p, len);
+        git_rows(p, len);
+        break;
+    case 'v':                           /* not done: what(1) row(2), as file(2) has unsaved edits, say two texts */
+        core_msg(type, seq, p, len);
+        if (len < 5) break;
+        say("");
+        if (!infiles || side != GIT || prompt || help || dropping || setting >= 0 || menu >= 0) { say("Git did nothing: there are unsaved edits"); break; }
+        dropwhat = *p++; len--;
+        dropid = p[0] | p[1] << 8;
+        dropfile = p[2] | p[3] << 8;
+        memset(dropname, 0, sizeof(dropname));
+        memset(dropwhy, 0, sizeof(dropwhy));
+        {
+            unsigned i, j;
+            for (i = 4, j = 0; i < len && p[i]; i++) if (j < sizeof(dropname) - 1) dropname[j++] = p[i];
+            for (i++, j = 0; i < len && j < sizeof(dropwhy) - 1; i++) dropwhy[j++] = p[i];
+        }
+        dropping = 2;
+        dropyes = 0;
+        break;
+    case 'w':                           /* git asks: 1, or 2 for a password, then the question; 0: never mind */
+        core_msg(type, seq, p, len);
+        question = p[0];
+        memset(answer, 0, sizeof(answer));
+        memset(asked, 0, sizeof(asked));
+        memcpy(asked, p + 1, len - 1 < sizeof(asked) - 1 ? len - 1 : sizeof(asked) - 1);
+        stale[ROWS - 1] = 1;
+        if (question && !question_shown()) say("Git needs your login. Alt-G to type it");
+        break;
     case 'f':
         core_msg(type, seq, p, len);
         hit_rows(p, len);
@@ -1680,7 +2025,7 @@ static void lost(void)
     sock = -1; online = 0;
     if (waiting == W_FILE) tab_failed();
     waiting = 0;
-    prompt = 0;
+    prompt = question = dropping = 0;
     if (termh) size_term(0);
     say("Lost the PC. Your last few edits may not have arrived");
 }
@@ -1801,6 +2146,7 @@ int main(int argc, char **argv)
         draw();
         if (tack && online && core_send('U')) tack = 0;
         if (fask && opened && online && !waiting && core_ask('L', ftop)) fask = 0;
+        if (gask && opened && online && !waiting && core_ask('I', gtop)) gask = 0;
         if (hask && opened && online && !waiting && core_ask('M', htop)) hask = 0;
         if (sock >= 0 && online && opened && (n = core_batch()))
             if (write(sock, oq, n) != n) lost();

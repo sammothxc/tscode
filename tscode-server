@@ -18,11 +18,12 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import git  # noqa: E402
 import highlight  # noqa: E402
 import terminal  # noqa: E402
 
 print = functools.partial(print, flush=True)
-VERSION = 7
+VERSION = 8
 LMAX = 250              # longest line the client can edit
 NEAR = 250              # lines this far from the last request are forgotten
 MAX_LINES = 32000
@@ -39,59 +40,6 @@ UNSAVED = 0xFE          # the client's square mark
 
 AUTOSAVE_AFTER = 1.0    # seconds without typing
 TERM_EVERY = 0.03       # seconds to gather what the terminal prints
-
-
-async def git(folder, *args):
-    """-> what it prints, or None if it fails"""
-    def run():      # in a thread: asyncio's own subprocesses can hang when cancelled as they start
-        try:
-            p = subprocess.run(["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", folder, *args],
-                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20)
-        except (OSError, subprocess.TimeoutExpired):
-            return None
-        return None if p.returncode else os.fsdecode(p.stdout)
-    return await asyncio.get_running_loop().run_in_executor(None, run)
-
-
-async def git_status(folder):
-    """-> (branch, marks). The branch is "main", "main*" with uncommitted changes, or
-    "" without git. marks has a letter for each changed path below folder; a path
-    ending in / stands for everything in it."""
-    out, prefix = await git(folder, "status", "--porcelain=v2", "--branch", "-z"), None
-    if out is not None:
-        prefix = await git(folder, "rev-parse", "--show-prefix")
-    if prefix is None:
-        return "", {}
-    prefix, info, marks = prefix.rstrip("\n"), {}, {}
-    out = iter(out.split("\0"))
-    for l in out:
-        kind = l[:1]
-        if kind == "#":
-            key, _, info[key] = l[2:].partition(" ")
-            continue
-        if kind == "?":
-            letter, path = "?", l[2:]
-        elif kind in ("1", "2"):
-            letter = l[3] if l[3] != "." else l[2]
-            path = l.split(" ", 8 if kind == "1" else 9)[-1]
-            if kind == "2":
-                next(out, None)                         # the name it had before
-        elif kind == "u":
-            letter, path = "U", l.split(" ", 10)[-1]
-        else:
-            continue
-        if path.startswith(prefix):
-            marks[path[len(prefix):]] = letter
-        elif path.endswith("/") and prefix.startswith(path):
-            marks[""] = letter                          # all of folder is untracked
-        else:
-            marks.setdefault("../", letter)             # elsewhere, for the branch's *
-    head = info.get("branch.head", "")
-    if head == "(detached)":
-        head = info.get("branch.oid", "")[:7]
-    if len(head) > 20:
-        head = head[:18] + ".."
-    return head + "*" * bool(marks), marks
 
 
 def split_lines(data):
@@ -115,6 +63,7 @@ class Step:
 
 class Doc:
     """One open file. Lines are bytes, so whatever encoding it has survives."""
+    fixed = False               # read only
 
     def __init__(self, path):
         self.path = path
@@ -204,6 +153,22 @@ class Doc:
         self.dirty = hashlib.sha1(self.eol.join(self.lines)).digest() != self.known
         return s.first, len(gone), len(new), cursor
 
+    def reload(self):
+        """the file was put back on disk: take that over as an edit that can be undone
+        -> (first line, lines gone, lines new), or None if it is all the same"""
+        with open(self.path, "rb") as f:
+            data = f.read()
+        old, (self.eol, new) = self.lines, split_lines(data)
+        first = next((i for i, (a, b) in enumerate(zip(old, new)) if a != b), min(len(old), len(new)))
+        tail = 0
+        while tail < min(len(old), len(new)) - first and old[-1 - tail] == new[-1 - tail]:
+            tail += 1
+        gone, part = len(old) - first - tail, new[first:len(new) - tail]
+        if gone or part:
+            self.change(first, gone, part, (first, 0), (first, 0))
+        self.stamp, self.known, self.dirty = self.disk_stamp(), hashlib.sha1(data).digest(), False
+        return (first, gone, len(part)) if gone or part else None
+
     def keep(self):
         """the server is stopping: put unsaved work beside the file, not over it"""
         n, path = 1, self.path + ".unsaved"
@@ -236,6 +201,33 @@ class Doc:
         return out
 
 
+class Diff:
+    """What changed in a file, to look at like a file"""
+    fixed, dirty, tabs, lang, stamp = True, False, False, "diff", None
+
+    def __init__(self, server, path, staged):
+        if not server.term and not server.inside(path):
+            raise ValueError("That is outside the project folder")
+        self.path = os.path.join(server.root, path) + (" (staged)" if staged else " (changes)")
+        self.lines = server.git.diff(path, staged)
+        full = os.path.join(server.root, path)
+        if self.lines is None and not staged and os.path.isfile(full) and not os.path.islink(full):    # a new file, or nothing
+            with open(full, "rb") as f:
+                data = f.read(MAX_SEARCHED)
+            if b"\0" in data:
+                self.lines = [b"A new binary file"]
+            elif server.git.look("ls-files", "--error-unmatch", "--", git.only(path)) is None:
+                self.lines = [b"+" + l for l in split_lines(data)[1]]
+        self.lines = (self.lines or [b"No changes"])[:MAX_LINES]
+
+    def conflict(self):
+        return False
+
+    def colors(self):
+        """classes: 1 added, 2 removed, 3 where"""
+        return [highlight.plain({b"+": 1, b"-": 2, b"@": 3}.get(l[:1], 0), min(len(l), LMAX)) for l in self.lines]
+
+
 class Session:
     def __init__(self, server, reader, writer):
         self.server, self.r, self.w = server, reader, writer
@@ -246,6 +238,12 @@ class Session:
         self.asked = None       # the version on the PC that the user was asked about
         self.poke = asyncio.Event()     # look at git now
         self.asked_git = False
+        self.git = git.State()
+        self.git_top = None     # first row of the git panel on the client's screen
+        self.git_sent = None
+        self.git_anew = False   # another list: the client is to go to its top
+        self.picking = None     # branches to choose from
+        self.question = None    # what git waits to hear from the user
         self.branch, self.marks, self.shown = "", {}, None
         self.top = None         # first file list row on the client's screen
         self.listed = None      # what it was last sent
@@ -306,7 +304,7 @@ class Session:
         self.hits_stale = True
         self.opened.setdefault(doc, set()).add(n)
         name = os.path.relpath(doc.path, self.server.root).encode("ascii", "replace")
-        self.send("o", struct.pack("<HBBH", len(doc.lines), doc.dirty, doc.tabs, n) + name[-60:])
+        self.send("o", struct.pack("<HBBH", len(doc.lines), doc.dirty | doc.fixed << 1, doc.tabs, n) + name[-60:])
 
     def check(self, again=False):
         """-> True if the PC has another version of the open file; asks the user which one to keep"""
@@ -384,6 +382,14 @@ class Session:
         if not 0 < number <= len(self.paths):
             raise ValueError("no such row")
         path = self.paths[number - 1]
+        if path[:2] in ("\0001", "\0002"):               # a row of the git panel: what changed in it
+            try:
+                self.present(Diff(self.server, path[2:], path[1] == "1"), number)
+            except (OSError, ValueError) as e:
+                self.message(str(getattr(e, "strerror", None) or e))
+            return
+        if path[:1] == "\0":
+            raise ValueError("no such file")
         if path.endswith("/"):
             self.server.expanded ^= {path}
             return
@@ -460,7 +466,7 @@ class Session:
             line = self.doc.lines[i]
             text = line[:LMAX]
             self.have[i] = runs[i]
-            self.send("t", struct.pack("<HBB", i, len(line) > LMAX, len(text)) + text + runs[i])
+            self.send("t", struct.pack("<HBB", i, len(line) > LMAX or self.doc.fixed, len(text)) + text + runs[i])
 
     def span(self, a):
         """two places from a frame; a column past the end of the line means its end"""
@@ -553,7 +559,7 @@ class Session:
     def matches(self, path):
         """-> [(line, column)] in one file, as it is with its unsaved edits"""
         text = self.query[0].lower()
-        doc = self.server.docs.get(os.path.realpath(os.path.join(self.server.root, path)))
+        doc = self.doc if path == self.path_of(self.doc) else self.server.docs.get(os.path.realpath(os.path.join(self.server.root, path)))
         if doc and (doc is self.doc or doc.dirty):
             lines = doc.lines
         else:
@@ -609,7 +615,7 @@ class Session:
         if select != NO_ROW:
             self.hit_top = max(0, min(select - 3, len(rows) - self.hit_room))
         out = struct.pack("<HHHH", len(rows), self.hit_top, min(self.count_hits(), 65535), select)
-        texts = {}
+        texts, here = {}, self.path_of(self.doc)
         for path, line, col in rows[self.hit_top:self.hit_top + LIST_ROWS]:
             if line is None:
                 text = path.encode("ascii", "replace")
@@ -620,14 +626,15 @@ class Session:
                 lines = texts[path]
                 text = lines[line][col:col + 14] if line < len(lines) else b""
                 text = bytes(ch if ch >= 32 else 32 for ch in text)
-            out += struct.pack("<HHBB", self.number(path), NO_ROW if line is None else line, min(col, LMAX), len(text)) + text
+            n = self.this if path == here else self.number(path)
+            out += struct.pack("<HHBB", n, NO_ROW if line is None else line, min(col, LMAX), len(text)) + text
         if out != self.hits_sent or select != NO_ROW:
             self.send("f", out)
             self.hits_sent = out
 
     def lines_of(self, path):
         full = os.path.realpath(os.path.join(self.server.root, path))
-        doc = self.server.docs.get(full)
+        doc = self.doc if path == self.path_of(self.doc) else self.server.docs.get(full)
         if doc and (doc is self.doc or doc.dirty):
             return doc.lines
         try:
@@ -640,6 +647,8 @@ class Session:
         """keep the matches in the file on screen right as it changes"""
         if self.query and self.hits_stale:
             here = self.path_of(self.doc)
+            if self.query[1] and self.doc.fixed:
+                return
             if not self.query[1]:
                 self.hits = {}
             self.hits[here] = self.matches(here)
@@ -705,6 +714,25 @@ class Session:
     def op(self, kind, a):
         doc, lines, have = self.doc, self.doc.lines, self.have
         self.seq += 1
+        if doc.fixed and (kind in "SVZC" or (kind == "Y" and a[0]) or (kind == "W" and not (self.query and self.query[1]))):
+            self.message("These are the changes, not the file: read only")
+            return
+        if kind == "I":
+            top = a[0] | a[1] << 8
+            if top == NO_ROW:
+                self.git_top = self.picking = None
+                return
+            if self.git_top is None:
+                self.poke.set()                         # it may have changed since we last looked
+            self.git_top, self.git_sent = top, None
+            self.show_git()
+            return
+        if kind == "X":
+            self.git_op(a)
+            return
+        if kind == "Q":
+            self.answer_git(a[1:] if a[0] else None)
+            return
         if kind == "T":
             self.show_terminal(a[0])
             return
@@ -833,7 +861,267 @@ class Session:
                     pass
             self.asked_git = True
             self.poke.clear()
-            self.branch, self.marks = await git_status(self.server.root)
+            await self.look()
+
+    async def look(self):
+        self.git = await git.status(self.server.git, self.git_top is not None)
+        self.branch, self.marks = self.git.branch, self.git.marks
+        self.show_git()
+
+    def git_rows(self):
+        """-> [(what its number stands for, kind, mark, text)]"""
+        if self.picking is not None:
+            return [("\0h", 0, " ", "SWITCH TO")] + [("\0b" + b, 3, "*" if b == self.git.name else " ", b) for b in self.picking]
+        rows = []
+        for title, kind, files in (("STAGED", 1, self.git.staged), ("CHANGES", 2, self.git.changes)):
+            if files:
+                rows.append((f"\0a{kind}", 0, " ", title))
+                rows += [(f"\0{kind}" + f[0], kind, f[1], f[0]) for f in files]
+        return rows[:MAX_LIST]
+
+    def git_to_top(self):
+        if self.git_top is not None:
+            self.git_top, self.git_anew = 0, True
+
+    def show_git(self):
+        """send the git panel, if the client shows it and it is different now"""
+        if self.git_top is None or self.server.current is not self:
+            return
+        rows, (button, count) = self.git_rows(), self.git.button()
+        if self.server.git_busy:
+            button = git.BUSY
+        elif button == git.PUSH and self.server.pull_first:
+            button, count = git.PULL, 0
+        flags = self.server.committed | self.git_anew << 1
+        self.server.committed = self.git_anew = False
+        out = struct.pack("<BBHHH", flags, button, min(count, 65535), len(rows), self.git_top)
+        for path, kind, mark, text in rows[self.git_top:self.git_top + LIST_ROWS]:
+            text = text.encode("ascii", "replace")
+            text = text if len(text) < 16 else b"<" + text[-14:]
+            out += struct.pack("<HBBB", self.number(path), kind, ord(mark), len(text)) + text
+        if out != self.git_sent or flags:
+            self.send("g", out)
+            self.git_sent = out
+
+    def git_op(self, a):
+        """a key in the git panel. What takes long goes on by itself; a message says how it went"""
+        save = a[0] == 9                                # do the rest, but save unsaved edits first
+        a = a[save:]
+        what, path = a[0], None
+        if save and what not in (1, 3, 5, 7):
+            raise ValueError("unknown git action")
+        if what in (1, 2, 7):
+            n = a[1] | a[2] << 8
+            if not 0 < n <= len(self.paths) or self.paths[n - 1][:1] != "\0":
+                raise ValueError("no such row")
+            path = self.paths[n - 1][1:]
+        if what == 8:
+            self.picking = None
+            self.git_to_top()
+            self.show_git()
+        elif not self.server.term:
+            # hooks and settings in the project can make git run any command
+            self.message("The PC only lets you look at git (--no-terminal)")
+        elif self.server.git_busy:
+            self.message("Git is still busy")
+        elif what == 2:
+            self.discard(path)
+        else:
+            work = {1: lambda: self.stage(path, save), 3: lambda: self.commit(a[1:].decode("cp437"), save), 4: self.push,
+                    5: lambda: self.pull(save), 6: self.pick_branch, 7: lambda: self.switch(path[1:], save)}.get(what)
+            if not work:
+                raise ValueError("unknown git action")
+            self.server.git_busy = asyncio.create_task(self.git_work(work()))
+            self.show_git()
+
+    async def git_work(self, work):
+        try:
+            await work
+        finally:
+            self.server.git_busy = None
+            if self.question:                           # nobody waits for the answer any more
+                self.answer_git(None)
+                self.send("w", b"\0")
+            await self.look()
+            self.show_git()
+            for s in {self, self.server.current} - {None}:
+                s.poke.set()
+
+    async def try_git(self, *args):
+        """-> its output, or None after telling the user what went wrong"""
+        done, out, err = await self.server.git.run(*args)
+        if done:
+            return out.decode("utf-8", "replace") + err
+        self.message(git.trouble(err + "\n" + out.decode("utf-8", "replace")))
+        return None
+
+    def all_saved(self, save, what, why, row="", docs=None):
+        """git only sees what is on disk -> whether these files are saved, or all. If not, asks the
+        user whether to, or does it if they said so. what and row are the action, why is for the user"""
+        docs = self.server.docs.values() if docs is None else docs
+        docs = [d for d in docs if d.dirty]
+        if self.server.auto:
+            return all([self.server.autosave(d) for d in docs])
+        if docs and not save:
+            doc, name = docs[0], os.path.basename(docs[0].path)
+            name = (name if len(name) < 16 else name[:13] + "..").encode("ascii", "replace")
+            more = b" and %d more have" % (len(docs) - 1) if docs[1:] else b" has"
+            tab = min(self.opened.get(doc, ()), default=0) or self.number(self.path_of(doc))
+            row = self.number("\0" + row) if row else 0
+            self.send("v", struct.pack("<BHH", what, row, tab) + name + more + b" unsaved edits\0" + why)
+            return False
+        for doc in docs:
+            name = os.path.basename(doc.path)[:30]
+            if doc.conflict() or doc.stamp and not os.path.exists(doc.path):
+                self.message(f"{name} changed on the PC too. Open it to choose")
+                return False
+            try:
+                doc.save()
+            except OSError as e:
+                self.message(f"{name} not saved: {e.strerror}")
+                return False
+            self.saved(doc)
+        if docs:
+            self.list()
+        return True
+
+    def conflicts(self):
+        """-> True after telling the user, if a file still has both sides of a merge in it"""
+        name = next((f[0] for f in self.git.changes if f[1] == "U"), None)
+        if name:
+            self.message(f"Settle the conflict in {os.path.basename(name)[:20]}, then stage it")
+        return bool(name)
+
+    async def stage(self, row, save=False):
+        """stage a file or all, or take it back. save: unsaved edits first"""
+        kind, path = row[0], row[1:]
+        if kind not in "a12":
+            return
+        if row == "a2":
+            self.git = await git.status(self.server.git, True)
+            if not self.conflicts() and self.all_saved(save, 1, b"Only what is saved can be staged", row):
+                await self.try_git("add", "-A")
+        elif kind == "a":
+            await self.try_git("reset", "-q")
+        elif kind == "2":
+            full = os.path.join(self.server.root, path)
+            doc = None if os.path.islink(full) else self.server.docs.get(os.path.realpath(full))
+            if self.all_saved(save, 1, b"Only what is saved can be staged", row, [doc] if doc else []):
+                await self.try_git("add", "-A", "--", git.only(path))
+        else:
+            origin = [f[2] for f in self.git.staged if f[0] == path and f[2]]
+            await self.try_git("reset", "-q", "--", *map(git.only, [path, *origin]))
+
+    async def commit(self, text, save):
+        self.git = await git.status(self.server.git, True)
+        why = b"They will not be in it, only what is staged" if self.git.staged else b"Only what is saved can be committed"
+        if self.conflicts() or not self.all_saved(save, 3, why):
+            return
+        if save:
+            self.git = await git.status(self.server.git, True)
+        if not self.git.staged:
+            if not self.git.changes:
+                self.message("There is nothing to commit")
+                return
+            if await self.try_git("add", "-A") is None:
+                return
+        if await self.try_git("commit", "-q", "-m", text) is not None:
+            self.server.committed = True
+            self.message(f"Committed to {self.git.name[:40]}")
+
+    async def push(self):
+        args = [] if self.git.upstream or not self.git.remote else ["-u", self.git.remote, self.git.name]
+        self.message("Pushing...")
+        done, out, err = await self.server.git.run("push", *args)
+        text = "Pushed" if done else git.trouble(err + "\n" + out.decode("utf-8", "replace"))
+        self.message(text)
+        self.server.pull_first = False
+        if text == git.NEWER:                           # count them for the button, if that needs no login
+            self.server.pull_first = not (await self.server.git.run("fetch", "-q", quiet=True))[0]
+
+    async def pull(self, save):
+        if self.all_saved(save, 5, b"Git only sees what is saved"):
+            self.message("Pulling...")
+            out = await self.try_git("pull")
+            if out is not None:
+                self.server.pull_first = False
+                self.message("There was nothing new" if "Already up to date" in out else "Pulled")
+
+    async def pick_branch(self):
+        self.picking = await self.server.git.branches()
+        if self.git_top is None:                        # closed meanwhile
+            self.picking = None
+            return
+        self.git_to_top()
+        if not self.picking:
+            self.picking = None
+            self.message("There are no branches yet")
+
+    async def switch(self, name, save):
+        if self.all_saved(save, 7, b"Git only sees what is saved", "b" + name) and await self.try_git("switch", "-q", name) is not None:
+            self.picking, self.server.pull_first = None, False
+            self.git_to_top()
+            self.message(f"Now on {name[:60]}")
+
+    def discard(self, path):
+        """put a changed file back as git has it, or delete a new one. The client has asked the user"""
+        kind, path = path[0], path[1:]
+        letter = next((f[1] for f in self.git.changes if f[0] == path), None) if kind == "2" else None
+        full = os.path.join(self.server.root, path)
+        if letter is None:
+            self.message("There is no change to discard")
+        elif letter == "U":
+            self.message("Settle the conflict first")
+        elif not self.server.inside(path):
+            self.message("That is outside the project folder")
+        elif letter == "?":
+            try:
+                os.unlink(full)
+                self.message("Deleted")
+            except OSError as e:
+                self.message(f"Not deleted: {e.strerror}")
+        else:
+            # a link is put back itself; the file it leads to is not what is discarded
+            doc = None if os.path.islink(full) else self.server.docs.get(os.path.realpath(full))
+            done, _, err = self.server.git.start(["checkout", "-q", "--", git.only(path)], 20)
+            if not done:
+                self.message(git.trouble(err))
+            else:
+                change = None
+                if doc and not os.path.islink(full):
+                    try:
+                        change = doc.reload()
+                        self.saved(doc)
+                    except (OSError, ValueError):       # guard() sees that it differs
+                        pass
+                if change and doc is self.doc:
+                    self.asked = None
+                    self.show_change(*change, (change[0], 0))
+                self.hits_stale = True
+                self.message("Discarded")
+        self.poke.set()
+
+    async def ask_git(self, text):
+        """git needs to know something from the user -> the answer, or None"""
+        text = " ".join(text.split())
+        if "authenticity of host" in text or "yes/no" in text:
+            self.server.git.why = "Git does not know that server yet: connect once from the terminal"
+            return None
+        m = re.match(r"(Username|Password|Enter passphrase) for (?:key )?'?(?:\w+://)?([^']*?)/?'?: ?$", text)
+        if m:
+            what, where = m.groups()
+            where = where.rsplit("@", 1)[-1].rsplit("/", 1)[-1]
+            text = f"{what.split()[-1].capitalize()} for "
+            room = 27 - len(text)
+            text += where if len(where) <= room else "<" + where[1 - room:]     # its end says whose it is
+        self.question = asyncio.get_running_loop().create_future()
+        self.send("w", bytes([1 if text.startswith("Username") else 2]) + text.encode("ascii", "replace")[:27] + b":")
+        return await self.question
+
+    def answer_git(self, text):
+        if self.question and not self.question.done():
+            self.question.set_result(text)
+        self.question = None
 
     async def frame(self):
         n = (await self.r.readexactly(1))[0]
@@ -860,6 +1148,7 @@ class Session:
         finally:
             for t in tasks:
                 t.cancel()
+            self.answer_git(None)
 
     async def guard(self):
         while True:
@@ -890,7 +1179,14 @@ class Server:
         self.failures = 0
         self.auto = False       # auto save; the client says
         self.clipboard = None   # lines
+        self.git_busy = None    # what git is doing for the client
+        self.committed = False  # the client's message is used, and it does not know yet
+        self.pull_first = False # a push was refused, and we could not look what is new
+        self.git = git.Repo(self.root, self.ask_git)
         self.term = terminal.Terminal(self.root, asyncio.get_running_loop(), self.term_changed) if term else None
+
+    async def ask_git(self, text):
+        return await self.current.ask_git(text) if self.current else None
 
     def term_changed(self):
         if self.current:
@@ -987,6 +1283,10 @@ class Server:
             self.current.w.close()                      # the newest connection wins
         self.current = session
 
+    def inside(self, path):
+        """is it in the project folder? A link there is, wherever it leads"""
+        return os.path.commonpath([os.path.realpath(os.path.dirname(os.path.join(self.root, path))), self.root]) == self.root
+
     def open(self, path, reload=True):
         full = os.path.realpath(os.path.join(self.root, path))
         if os.path.commonpath([full, self.root]) != self.root:
@@ -1036,6 +1336,7 @@ async def main():
         ap.error(f"{o.folder} is not a folder")
     code = o.code or f"{secrets.randbelow(10**6):06d}"
     server = Server(o.folder, code, not o.no_terminal)
+    await server.git.listen()
     srv = await asyncio.start_server(server.client, o.bind, o.port)
     stop = asyncio.Event()
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
@@ -1046,6 +1347,7 @@ async def main():
               "Use this only on a network you trust, or start it with --no-terminal.")
     await stop.wait()
     srv.close()
+    server.git.close()
     if server.term:
         server.term.close()
     for doc in server.docs.values():

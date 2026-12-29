@@ -56,11 +56,18 @@ NAMES = {"cpp": "C++", "cc": "C++", "hpp": "C++", "js": "JavaScript", "java": "J
 
 def title(name, lang):
     """what to call the language on screen; several share one set of coloring rules"""
+    if lang == "diff":
+        return "Changes"
     base = name.rsplit("/", 1)[-1]
     if base.startswith("Makefile"):
         return "Makefile"
     named = NAMES.get(base.rsplit(".", 1)[-1].lower()) if "." in base else None
     return named or {"c": "C", "python": "Python", "shell": "Shell"}.get(lang, "Text")
+
+
+def plain(cls, n):
+    """-> runs for n characters of one class"""
+    return bytes(cls << 5 | min(32, n - i) - 1 for i in range(0, n, 32)) if cls else b""
 
 
 @lru_cache(maxsize=60000)

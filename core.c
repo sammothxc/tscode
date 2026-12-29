@@ -136,6 +136,7 @@ static void confirm(uint16_t seq)
     if (!n) return;
     oqlen -= n; inflight -= n;
     memmove(oq, oq + n, oqlen);
+    memset(oq + oqlen, 0, n);                   /* there may have been a password in it */
     if (lastoff < n) canmerge = 0; else lastoff -= n;
 }
 
