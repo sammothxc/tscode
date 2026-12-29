@@ -17,9 +17,10 @@ def one(seed):
     text = "\n".join((src * 4)[:rnd.choice([1, 30, 400, 1000])]) + "\n"
     for p in (start, f"{proj}/{name}"): open(p, "w").write(text)
     open(proj + "/other", "w").write("other\n" * 90)
-    port = 20000 + os.getpid() % 20000 + seed
+    port = 26000 + (os.getpid() * 20 + seed) % 6000      # below 32768: Linux gives higher ones to outgoing connections
     srv = subprocess.Popen([os.path.abspath(os.environ.get("TSCODE_SERVER", top + "/tscode-server")), "-b", "127.0.0.1", "-p", str(port), "-c", "123456", proj], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    srv.stdout.readline(); srv.stdout.readline()
+    said = srv.stdout.readline() + srv.stdout.readline()
+    if "Pairing code" not in said: sys.exit("The server did not start: " + said + srv.communicate()[0])
     try:
         r = subprocess.run([exe, str(seed), steps, str(port), name, start, f"{tmp}/col{seed}", f"{tmp}/want{seed}"], capture_output=True, text=True, timeout=100)
     finally:

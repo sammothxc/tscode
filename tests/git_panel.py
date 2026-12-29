@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """The git panel, on throwaway repositories with a home folder and remotes of their own."""
-import atexit, os, random, re, signal, socket, struct, subprocess, sys, tempfile, time
+import atexit, os, random, re, shutil, signal, socket, struct, subprocess, sys, tempfile, time
 from http_remote import serve
 top = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 root = tempfile.mkdtemp(prefix="tscode-server-git-"); proj = root + "/proj"; os.mkdir(proj)
+atexit.register(shutil.rmtree, root, ignore_errors=True)      # it gets very many files
 def put(p, d): open(p, "wb").write(d)
 def get(p): return open(p, "rb").read()
 class Srv:
     def __init__(self, port, *more):
         self.port = port; self.p = subprocess.Popen([os.path.abspath(os.environ.get("TSCODE_SERVER", top + "/tscode-server")), "-b", "127.0.0.1", "-p", str(port), "-c", "123456", *more, proj], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         atexit.register(self.p.terminate)
-        self.p.stdout.readline(); self.p.stdout.readline()
+        start = self.p.stdout.readline() + self.p.stdout.readline()
+        if "Pairing code" not in start: sys.exit("The server did not start: " + start + self.p.communicate()[0])
     def stop(self): self.p.send_signal(signal.SIGINT); return self.p.communicate(timeout=10)[0]
 class C:
     def __init__(self, s, path, code=b"123456"):
@@ -26,7 +28,8 @@ class C:
 bad = 0
 def ok(name, cond):
     global bad; bad += not cond; print("ok  " if cond else "FAIL", name)
-base = 31000 + os.getpid() * 20 % 9000
+# below 32768: Linux gives higher ports to outgoing connections
+base = 21000 + os.getpid() * 20 % 5000
 os.environ.update(HOME=root, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=root + "/config", XDG_CONFIG_HOME=root, TMPDIR=root)
 for v in ("SSH_AUTH_SOCK", "GIT_ASKPASS", "SSH_ASKPASS"): os.environ.pop(v, None)
 def git(*a, at=proj): return subprocess.run(["git", "-C", at, *a], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout.strip()

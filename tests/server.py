@@ -12,7 +12,8 @@ class Srv:
     def __init__(self, port, *more):
         self.port = port; self.p = subprocess.Popen([os.path.abspath(os.environ.get("TSCODE_SERVER", top + "/tscode-server")), "-b", "127.0.0.1", "-p", str(port), "-c", "123456", *more, proj], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         atexit.register(self.p.terminate)
-        self.p.stdout.readline(); self.p.stdout.readline()
+        start = self.p.stdout.readline() + self.p.stdout.readline()
+        if "Pairing code" not in start: sys.exit("The server did not start: " + start + self.p.communicate()[0])
     def stop(self): self.p.send_signal(signal.SIGINT); return self.p.communicate(timeout=10)[0]
 class C:
     def __init__(self, s, path, code=b"123456"):
@@ -28,7 +29,8 @@ class C:
 bad = 0
 def ok(name, cond):
     global bad; bad += not cond; print("ok  " if cond else "FAIL", name)
-base = 41000 + os.getpid() * 20 % 9000
+# below 32768: Linux gives higher ports to outgoing connections
+base = 11000 + os.getpid() * 20 % 5000
 s = Srv(base)
 for p in (b"../secret", b"link", root.encode() + b"/secret", b"bin", b".", b"nodir/x"): ok(f"refuses {p.decode()[-12:]}", C(s, p).first[:1] == b"x")
 c = C(s, b"dos.txt"); c.op(b"R", b"\0\0\3\0!"); c.op(b"N", b"\1\0\1"); c.op(b"S"); c.until(b"m"); ok("keeps CRLF", get(proj + "/dos.txt") == b"one!\r\nt\r\nwo\r\n")
@@ -121,7 +123,7 @@ c.type(b"yes | head -300000; echo done\r"); t = time.time(); ok("a flood of outp
 c.op(b"R", b"\0\0\0\0V"); c.op(b"T", b"\0"); c.type(b"echo hid\"\"den\r"); time.sleep(.3); c.show(); ok("goes on while hidden", c.wait(has("hidden")))
 c.s.close(); time.sleep(.2); c = T(s, b"a.c"); c.show(); ok("and after a reconnect", c.wait(has("hidden")))
 c.type(b"exit\r"); ok("says when the shell ends", c.wait(lambda c: getattr(c, "at", b"\1")[:1] == b"\0")); c.show(); c.type(b"echo again\r"); ok("and starts another", c.wait(has("again")))
-c.type(b"sleep 987\r"); time.sleep(.3); s.stop(); time.sleep(.3); ok("stopping leaves nothing running", subprocess.run(["pgrep", "-f", "^sleep 987$"], stdout=subprocess.DEVNULL).returncode == 1)
+c.type(b"sleep %d\r" % (10**6 + os.getpid())); time.sleep(.3); s.stop(); time.sleep(.3); ok("stopping leaves nothing running", subprocess.run(["pgrep", "-f", f"^sleep {10**6 + os.getpid()}$"], stdout=subprocess.DEVNULL).returncode == 1)
 s = Srv(base + 10, "--no-terminal"); c = T(s, b"a.c"); c.show(); c.type(b"touch pwned\r"); m = c.until(b"u"); ok("--no-terminal refuses", m[3] == 0 and b"does not allow" in c.until(b"m")); time.sleep(.3); s.stop(); ok("and runs nothing", not os.path.exists(proj + "/pwned"))
 left = [n for n in os.listdir(proj) if "tscode-" in n]; ok("no temporary files left", not left)
 sys.exit(bad > 0)
