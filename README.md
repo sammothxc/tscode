@@ -19,6 +19,7 @@ This is an early version. Be aware that things may crash or not work as expected
 - Compile-on-PC then run-on-local functionality
 - Source control panel
 - Custom themes
+- Man page (lightweight usage only) and F1 Help Guide (in depth)
 
 ## Installing
 
