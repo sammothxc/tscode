@@ -7,7 +7,7 @@ def put(p, d): open(p, "wb").write(d)
 def get(p): return open(p, "rb").read()
 class Srv:
     def __init__(self, port, *more):
-        self.port = port; self.p = subprocess.Popen([top + "/tscode-server", "-b", "127.0.0.1", "-p", str(port), "-c", "123456", *more, proj], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.port = port; self.p = subprocess.Popen([os.path.abspath(os.environ.get("TSCODE_SERVER", top + "/tscode-server")), "-b", "127.0.0.1", "-p", str(port), "-c", "123456", *more, proj], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         atexit.register(self.p.terminate)
         self.p.stdout.readline(); self.p.stdout.readline()
     def stop(self): self.p.send_signal(signal.SIGINT); return self.p.communicate(timeout=10)[0]
@@ -25,7 +25,7 @@ class C:
 bad = 0
 def ok(name, cond):
     global bad; bad += not cond; print("ok  " if cond else "FAIL", name)
-base = 51000 + os.getpid() % 9000
+base = 51000 + os.getpid() * 20 % 9000
 class E(C):
     """keeps the text as a client would, from what it is told"""
     def __init__(self, s, path): super().__init__(s, path); self.t = [None] * struct.unpack("<H", self.first[3:5])[0]; self.fill()

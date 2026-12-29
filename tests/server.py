@@ -10,7 +10,7 @@ put(root + "/secret", b"x"); os.symlink(root + "/secret", proj + "/link"); put(p
 put(proj + "/dos.txt", b"one\r\ntwo\r\n"); put(proj + "/a.c", b"int a;\n"); os.chmod(proj + "/a.c", 0o755); put(proj + "/odd", b"\xff\xe9 caf\xe9\r\nx\n")
 class Srv:
     def __init__(self, port, *more):
-        self.port = port; self.p = subprocess.Popen([top + "/tscode-server", "-b", "127.0.0.1", "-p", str(port), "-c", "123456", *more, proj], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.port = port; self.p = subprocess.Popen([os.path.abspath(os.environ.get("TSCODE_SERVER", top + "/tscode-server")), "-b", "127.0.0.1", "-p", str(port), "-c", "123456", *more, proj], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         atexit.register(self.p.terminate)
         self.p.stdout.readline(); self.p.stdout.readline()
     def stop(self): self.p.send_signal(signal.SIGINT); return self.p.communicate(timeout=10)[0]
@@ -28,7 +28,7 @@ class C:
 bad = 0
 def ok(name, cond):
     global bad; bad += not cond; print("ok  " if cond else "FAIL", name)
-base = 41000 + os.getpid() % 9000
+base = 41000 + os.getpid() * 20 % 9000
 s = Srv(base)
 for p in (b"../secret", b"link", root.encode() + b"/secret", b"bin", b".", b"nodir/x"): ok(f"refuses {p.decode()[-12:]}", C(s, p).first[:1] == b"x")
 c = C(s, b"dos.txt"); c.op(b"R", b"\0\0\3\0!"); c.op(b"N", b"\1\0\1"); c.op(b"S"); c.until(b"m"); ok("keeps CRLF", get(proj + "/dos.txt") == b"one!\r\nt\r\nwo\r\n")

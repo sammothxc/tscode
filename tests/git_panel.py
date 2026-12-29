@@ -8,7 +8,7 @@ def put(p, d): open(p, "wb").write(d)
 def get(p): return open(p, "rb").read()
 class Srv:
     def __init__(self, port, *more):
-        self.port = port; self.p = subprocess.Popen([top + "/tscode-server", "-b", "127.0.0.1", "-p", str(port), "-c", "123456", *more, proj], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.port = port; self.p = subprocess.Popen([os.path.abspath(os.environ.get("TSCODE_SERVER", top + "/tscode-server")), "-b", "127.0.0.1", "-p", str(port), "-c", "123456", *more, proj], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         atexit.register(self.p.terminate)
         self.p.stdout.readline(); self.p.stdout.readline()
     def stop(self): self.p.send_signal(signal.SIGINT); return self.p.communicate(timeout=10)[0]
@@ -26,7 +26,7 @@ class C:
 bad = 0
 def ok(name, cond):
     global bad; bad += not cond; print("ok  " if cond else "FAIL", name)
-base = 31000 + os.getpid() % 9000
+base = 31000 + os.getpid() * 20 % 9000
 os.environ.update(HOME=root, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=root + "/config", XDG_CONFIG_HOME=root, TMPDIR=root)
 for v in ("SSH_AUTH_SOCK", "GIT_ASKPASS", "SSH_ASKPASS"): os.environ.pop(v, None)
 def git(*a, at=proj): return subprocess.run(["git", "-C", at, *a], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout.strip()
@@ -97,7 +97,7 @@ put(proj + "/a.c", b"first\n"); os.symlink("a.c", proj + "/ln"); git("add", "-A"
 c.op(b"E", n); time.sleep(.5); c.said = []; t = get(proj + "/b.c"); c2 = c; c.s.close(); time.sleep(.3); c = G(s, b"b.c"); c.shows(CH, (2, "M", "ln")); c.op(b"R", b"\0\0\0\0Q"); c.x(2, c.id(2, "ln")); c.says("Discarded"); c.said = []; c.op(b"S"); ok("discarding a link leaves the file it led to", c.says("Saved") and os.readlink(proj + "/ln") == "a.c" and get(proj + "/b.c") == b"Q" + t); git("checkout", "-q", "--", "b.c")
 put(proj + "/no", b"n\n"); os.chmod(proj + "/no", 0); again(); c.wait(lambda c: any(r[2] == "no" for r in c.rows)); c.said = []; c.op(b"E", c.id(2, "no")); ok("an unreadable file is only a message", c.says("Permission denied")); os.unlink(proj + "/no")
 put(proj + "/b.c", b"find me\n"); again(); c.shows(CH, (2, "M", "b.c")); c.opens = []; n = c.id(2, "b.c"); c.op(b"E", n); c.wait(lambda c: c.opens); c.op(b"F", b"\0\0\0\0\5find"); m = c.until(b"f"); ok("matches in a changes tab lead there", m[11:13] == n); git("checkout", "-q", "--", "b.c")
-put(hook, b"#!/bin/sh\ngit diff --cached --name-only -- '*.c' > ../globbed\nsleep 1\n"); os.chmod(hook, 0o755); put(proj + "/a.c", b"slow\n"); again(); c.wait(lambda c: ("a.c" in [r[2] for r in c.rows]) and len(c.rows) == 2); c.x(3, b"slow"); time.sleep(.3); c.op(b"I", b"\xff\xff"); c.says("Committed"); time.sleep(.5); c.flags = []; c.op(b"I", b"\0\0"); ok("the message is cleared after closing the panel", c.wait(lambda c: c.flags) and c.flags[0] & 1); c.flags = []; again(); ok("once", c.wait(lambda c: c.flags) and not c.flags[0] & 1); ok("hooks can use wildcards", get(root + "/globbed") == b"a.c\n"); os.unlink(hook)
+put(hook, b"#!/bin/sh\ngit diff --cached --name-only -- '*.c' > ../globbed\necho $LD_LIBRARY_PATH > ../libs\nsleep 1\n"); os.chmod(hook, 0o755); put(proj + "/a.c", b"slow\n"); again(); c.wait(lambda c: ("a.c" in [r[2] for r in c.rows]) and len(c.rows) == 2); c.x(3, b"slow"); time.sleep(.3); c.op(b"I", b"\xff\xff"); c.says("Committed"); time.sleep(.5); c.flags = []; c.op(b"I", b"\0\0"); ok("the message is cleared after closing the panel", c.wait(lambda c: c.flags) and c.flags[0] & 1); c.flags = []; again(); ok("once", c.wait(lambda c: c.flags) and not c.flags[0] & 1); ok("hooks can use wildcards", get(root + "/globbed") == b"a.c\n"); ok("and get the PC's own libraries", get(root + "/libs").decode() == os.environ.get("LD_LIBRARY_PATH", "") + "\n"); os.unlink(hook)
 put(proj + "/[ab].c", b"w\n"); put(proj + "/a.c", b"w\n"); again(); c.wait(lambda c: len(c.rows) == 3); c.x(1, c.id(2, "[ab].c")); ok("but file names are no wildcards", c.shows(ST, (1, "A", "[ab].c"), CH, (2, "M", "a.c"))); git("reset", "-q", "--hard")
 git("switch", "-qc", "left"); put(proj + "/a.c", b"L\n"); git("commit", "-qam", "L"); git("switch", "-q", "main"); put(proj + "/a.c", b"R\n"); git("commit", "-qam", "R"); git("merge", "left"); head = git("rev-parse", "HEAD"); again(); c.shows(CH, (2, "U", "a.c")); c.x(3, b"m"); ok("does not commit a conflict", c.says("Settle the conflict in a.c") and git("rev-parse", "HEAD") == head); c.wait(lambda c: c.button != BUSY); c.x(1, struct.pack("<H", c.rows[0][3])); ok("nor stage it with all the rest", c.says("Settle") and "UU a.c" in git("status", "--porcelain")); git("merge", "--abort")
 ssh = root + "/ssh"; put(ssh, b'#!/bin/sh\nfor i in 1 2 3; do echo x >> ' + root.encode() + b'/tries; "$SSH_ASKPASS" "u@h password: " >/dev/null; done\necho "Permission denied" >&2\nexit 255\n'); os.chmod(ssh, 0o755); git("config", "core.sshCommand", ssh); git("remote", "set-url", "origin", "ssh://u@h/r"); again(); c.wait(lambda c: c.button == PUSH); c.asks = []; c.x(5); c.wait(lambda c: c.asks); c.op(b"Q", b"\0"); ok("ssh asks no more after Esc", c.says("cancelled") and c.wait(lambda c: c.button != BUSY) and [a for a in c.asks if a[0]].__len__() == 1 and get(root + "/tries") == b"x\n")

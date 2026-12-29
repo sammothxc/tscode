@@ -18,7 +18,7 @@ def one(seed):
     for p in (start, f"{proj}/{name}"): open(p, "w").write(text)
     open(proj + "/other", "w").write("other\n" * 90)
     port = 20000 + os.getpid() % 20000 + seed
-    srv = subprocess.Popen([top + "/tscode-server", "-b", "127.0.0.1", "-p", str(port), "-c", "123456", proj], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    srv = subprocess.Popen([os.path.abspath(os.environ.get("TSCODE_SERVER", top + "/tscode-server")), "-b", "127.0.0.1", "-p", str(port), "-c", "123456", proj], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     srv.stdout.readline(); srv.stdout.readline()
     try:
         r = subprocess.run([exe, str(seed), steps, str(port), name, start, f"{tmp}/col{seed}", f"{tmp}/want{seed}"], capture_output=True, text=True, timeout=100)
