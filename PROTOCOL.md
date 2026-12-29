@@ -19,6 +19,9 @@ One TCP connection on port 8088. Numbers are little-endian. Lines and columns co
 | `F` | all(1) line(2) column(1) rows(1) text | search this file, or all with 1, starting from the cursor; there is room for so many rows |
 | `M` | row(2) | send me the matches from this row on, and again when they change |
 | `W` | all(1) row(2) text | replace the match in this row, or all with 1, by the text |
+| `I` | row(2) | send me the git panel from this row on, and again when it changes; 65535: no more |
+| `X` | what(1) and maybe id(2) or text | git: 1 stage this row or take it back, 2 discard it, 3 commit with this message, 4 push, 5 pull, 6 list the branches in the panel, 7 switch to this one, 8 back from the branches, 9 followed by a whole 1, 3, 5 or 7: do that, but save unsaved edits first |
+| `Q` | answered(1) text | the answer to `w`; 0 to cancel |
 | `G` | line(2) count(1) | send me these lines |
 | `S` | | save |
 | `P` | 0 on(1) | auto save, 0 or 1; off until the client says. The first byte is for settings to come |
@@ -36,11 +39,14 @@ One TCP connection on port 8088. Numbers are little-endian. Lines and columns co
 
 | Type | Payload | |
 |---|---|---|
-| `o` | lines(2) unsaved(1) tabs(1) id(2) name | the file is open; tabs is 1 if it is indented with them |
+| `o` | lines(2) state(1) tabs(1) id(2) name | the file is open; state is 1 for unsaved edits, 2 for a file's changes, which are read only and have classes of their own: added, removed, where; tabs is 1 if it is indented with them |
 | `x` | text | refused |
 | `t` | line(2) cut(1) n(1) text(n) colors | a line |
 | `e` | first(2) gone(2) new(2) line(2) column(1) unsaved(1) | so many lines from first on were replaced by so many new ones; the cursor goes to line and column |
 | `f` | rows(2) first(2) matches(2) go(2), then for up to 22 rows: id(2) line(2) column(1) n(1) text(n) | the matches; go is the row to go to, or 65535. Line 65535 is the name of the file that the next rows are in |
+| `g` | flags(1) button(1) count(2) rows(2) first(2), then for up to 22 rows: id(2) kind(1) mark(1) n(1) text(n) | the git panel. The button is for: 0 nothing, 1 commit, 2 commit all, 3 push, 4 pull, 5 wait. Kinds: 0 heading, 1 staged, 2 changed, 3 branch. Flags are sent once: 1 if the commit message has been used, 2 for another list, to be shown from its top. `E` with the id of a staged or changed file opens its changes |
+| `v` | what(1) row(2) id(2) text 0 text | this `X` (1, 3, 5 or 7, with its row or 0) was not done, as the file with this id has unsaved edits. The texts say so and why it matters. `X` 9 saves and does it, `E` or `B` goes there |
+| `w` | kind(1) question | git asks for something: 1, or 2 if it is not to be shown. 0: never mind |
 | `c` | line(2) colors | new colors for a line |
 | `m` | text | show this in the status bar |
 | `d` | id(2) | this file has been saved, also when it is not the one open now |
@@ -64,7 +70,7 @@ message as the server will send that line's colors again once it handles the edi
 
 Opening another file goes through the same queue, after any edits to the old one. The client then queues nothing, and holds back what is typed, until the server has confirmed the `E`. By then either `o` has come or the file could not be opened, so no line number can be taken for one in the wrong file.
 
-Edits that need more of the file than the client has (`Y`, `V`, `Z`, `C`, `F` and `W`) wait in the same way: the server answers with `e`, `f` or `m` before it confirms anything later, so the line numbers in them need no moving.
+Edits that need more of the file than the client has (`Y`, `V`, `Z`, `C`, `F` and `W`) and `X` 2 wait in the same way: the server answers with `e`, `f` or `m` before it confirms anything later, so the line numbers in them need no moving.
 
 Tabs are the client's own business: it keeps an id and a cursor position for each, and sends `B` to come back to one. The server keeps every file opened, with its unsaved edits, closed or not.
 
