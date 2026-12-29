@@ -46,8 +46,8 @@ and type the pairing code the PC printed. `tscode -m` starts with shades instead
 | F1 | Help |
 | F2 | Settings |
 | F3, F4 | Previous, next tab |
-| F10, or Alt-F, E, V, G, R | Menus: arrows move, Enter chooses, Esc closes; or press an item's highlighted letter |
-| Alt-B, or Ctrl-B | Go to the file list, showing it if hidden; from the list, hide it |
+| Alt-F, E, V, G, R | Menus: arrows move, Enter chooses, Esc closes; or press an item's highlighted letter |
+| Alt-B | Go to the file list, showing it if hidden; from the list, hide it |
 | Alt-C | Go to the terminal, showing it if hidden; from the terminal, hide it |
 | Alt-T | Back to the text, leaving the panels open |
 | Ctrl-S | Save on the PC, without waiting for auto save |
@@ -57,13 +57,13 @@ and type the pairing code the PC printed. `tscode -m` starts with shades instead
 
 The bottom line shows the project's git branch (`*`: uncommitted changes), messages, the cursor position and the language.
 
-Auto save writes the file about a second after you stop typing. If the file was changed or deleted on the PC meanwhile it leaves that alone and says so; Ctrl-S overwrites it. Turn it off in the settings (F2). Settings are kept in `~/.tscode` on the ELKS machine, so they are the same whichever PC you connect to.
+Auto save writes the file about a second after you stop typing. If the open file changes on the PC, by a command in the terminal for example, you are asked whether to discard your version or overwrite the PC's; until you choose, nothing is saved. If it was deleted there, auto save leaves it at that and says so; Ctrl-S restores it. Turn it off in the settings (F2). Settings are kept in `~/.tscode` on the ELKS machine, so they are the same whichever PC you connect to.
 
 In the file list, Enter opens a file, or opens and closes a folder; Left and Right do that for folders too, and Esc goes back to the text. The letter after a name is git's (`M` changed, `A` added, `?` not tracked) and a square means unsaved edits. A file opens in a new tab, or in the current one if that is empty; if it already has a tab, that one is shown. Each tab, up to 10, remembers where you were. You can switch or close tabs without saving first.
 
 The terminal is a shell on the PC, in the project folder. While you are in it every key without Alt goes to the program, so Ctrl-C, Ctrl-W, Esc and the function keys do what they do there. It goes on running while the panel is hidden or the connection is down; `exit` ends it. There is no scrolling back: use `less` for long output.
 
-Edits not yet saved stay in the server so you can quit, reboot, or lose the connection and carry on. If the server is stopped it puts them beside the file, as `<file>.unsaved`. If the file changed on the PC meanwhile, saving warns first.
+Edits not yet saved stay in the server so you can quit, reboot, or lose the connection and carry on. If the server is stopped it puts them beside the file, as `<file>.unsaved`.
 
 ## Security
 
