@@ -62,7 +62,7 @@ and type the pairing code the PC printed. `tscode -m` starts with shades instead
 
 The bottom line shows the project's git branch (`*`: uncommitted changes), messages, the cursor position and the language.
 
-Auto save writes the file about a second after you stop typing. If the open file changes on the PC, by a command in the terminal for example, you are asked whether to discard your version or overwrite the PC's; until you choose, nothing is saved. If it was deleted there, auto save leaves it at that and says so; Ctrl-S restores it. Turn it off in the settings (F2). Settings are kept in `~/.tscode` on the ELKS machine, so they are the same whichever PC you connect to.
+Auto save writes the file about a second after you stop typing. If the open file changes on the PC, by a command in the terminal for example, you are asked whether to discard your version or overwrite the PC's; until you choose, nothing is saved. If it was deleted there, auto save leaves it at that and says so; Ctrl-S restores it. Turn it off in the settings (F2), where you can also choose the theme and hide the line numbers. Settings are kept in `~/.tscode` on the ELKS machine, so they are the same whichever PC you connect to.
 
 In the file list, Enter opens a file, or opens and closes a folder; Left and Right do that for folders too, and Esc goes back to the text. The letter after a name is git's (`M` changed, `A` added, `?` not tracked) and a square means unsaved edits. A file opens in a new tab, or in the current one if that is empty; if it already has a tab, that one is shown. Each tab, up to 10, remembers where you were. You can switch or close tabs without saving first.
 

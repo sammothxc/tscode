@@ -32,7 +32,8 @@
 #define TERMROWS 8              /* of the terminal, without its heading */
 #define BOTTOM   (ROWS - 1 - termh)     /* the terminal's heading, or the status bar */
 #define TEXTROWS (BOTTOM - TOP)
-#define GUTTER   6
+#define NUMW     6              /* width of the line numbers */
+#define GUTTER   (numbers ? NUMW : 0)
 #define TEXTCOLS (COLS - GUTTER - panel)
 #define PANEL    22             /* width of the file list with its border */
 #define FTOP     2              /* its first row, under the heading */
@@ -204,6 +205,7 @@ static int choice;              /* 0 discard, 1 overwrite; -1 at first, so a str
 
 /* ---- settings: kept in ~/.tscode on this machine ---- */
 static int autosave = 1;        /* the PC does it, and is told when we connect */
+static int numbers = 1;         /* show line numbers */
 static int unkept;              /* changed since they were written */
 static const char *const off_on[2] = { "off", "on" };
 static const struct {
@@ -213,8 +215,9 @@ static const struct {
 } settings[] = {
     { "Auto save", "autosave", off_on, 2, &autosave },
     { "Theme", "theme", theme_names, 3, &theme },
+    { "Line numbers", "numbers", off_on, 2, &numbers },
 };
-enum { SET_AUTOSAVE, SET_THEME, SETTINGS };
+enum { SET_AUTOSAVE, SET_THEME, SET_NUMBERS, SETTINGS };
 static int setting = -1;        /* row chosen in the settings box, -1 when closed */
 #define SETROW   9              /* screen row of the first one */
 #define SETCOL   19
@@ -294,12 +297,12 @@ static void draw_line(int row)
     unsigned __far *v = video + row * COLS + panel;
     unsigned blank = (unsigned)th[0] << 8 | ' ';
     unsigned from = 1, to = 0, mark = (unsigned)th[S_MARK] << 8;   /* characters selected */
-    char num[GUTTER + 1];
+    char num[NUMW + 1];
     Line *w;
 
-    memset(num, ' ', GUTTER);
-    if (l < total) number(num, l + 1, GUTTER - 1);
-    num[GUTTER] = 0;
+    memset(num, ' ', NUMW);
+    if (l < total) number(num, l + 1, NUMW - 1);
+    num[NUMW] = 0;
     put_text(row, panel, num, GUTTER, th[l == cy ? S_CURNUM : S_NUM]);
     v += GUTTER;
     w = core_line(l);
@@ -1649,7 +1652,9 @@ static void change(int i, int step)
     }
     *settings[i].value = to;
     unkept = 1;
-    if (i == SET_THEME) { th = themes[theme]; redraw_all(); }
+    if (i == SET_THEME) th = themes[theme];
+    if (i == SET_NUMBERS) moved(cy);            /* the text is wider or narrower now */
+    if (i != SET_AUTOSAVE) redraw_all();
 }
 
 static const char *settings_path(void)
