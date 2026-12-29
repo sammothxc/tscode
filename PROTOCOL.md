@@ -12,6 +12,13 @@ One TCP connection on port 8088. Numbers are little-endian. Lines and columns co
 | `R` | line(2) column(1) deleted(1) text | replace text within a line |
 | `N` | line(2) column(1) | split a line |
 | `J` | line(2) | join the next line to this one |
+| `Y` | what(1) span | 0 copies, 1 cuts, 2 deletes. A span is line(2) column(1) line(2) column(1), up to but not including the second place; column 255 is the end of the line |
+| `V` | span | paste in place of it |
+| `Z` | redo(1) | undo, or redo with 1 |
+| `C` | first(2) last(2) line(2) column(1) | turn these lines into comments or back; then the cursor |
+| `F` | all(1) line(2) column(1) rows(1) text | search this file, or all with 1, starting from the cursor; there is room for so many rows |
+| `M` | row(2) | send me the matches from this row on, and again when they change |
+| `W` | all(1) row(2) text | replace the match in this row, or all with 1, by the text |
 | `G` | line(2) count(1) | send me these lines |
 | `S` | | save |
 | `P` | 0 on(1) | auto save, 0 or 1; off until the client says. The first byte is for settings to come |
@@ -32,6 +39,8 @@ One TCP connection on port 8088. Numbers are little-endian. Lines and columns co
 | `o` | lines(2) unsaved(1) tabs(1) id(2) name | the file is open; tabs is 1 if it is indented with them |
 | `x` | text | refused |
 | `t` | line(2) cut(1) n(1) text(n) colors | a line |
+| `e` | first(2) gone(2) new(2) line(2) column(1) unsaved(1) | so many lines from first on were replaced by so many new ones; the cursor goes to line and column |
+| `f` | rows(2) first(2) matches(2) go(2), then for up to 22 rows: id(2) line(2) column(1) n(1) text(n) | the matches; go is the row to go to, or 65535. Line 65535 is the name of the file that the next rows are in |
 | `c` | line(2) colors | new colors for a line |
 | `m` | text | show this in the status bar |
 | `d` | id(2) | this file has been saved, also when it is not the one open now |
@@ -54,6 +63,8 @@ So a message from the server can be about a file that is some edits behind. The 
 message as the server will send that line's colors again once it handles the edit.
 
 Opening another file goes through the same queue, after any edits to the old one. The client then queues nothing, and holds back what is typed, until the server has confirmed the `E`. By then either `o` has come or the file could not be opened, so no line number can be taken for one in the wrong file.
+
+Edits that need more of the file than the client has (`Y`, `V`, `Z`, `C`, `F` and `W`) wait in the same way: the server answers with `e`, `f` or `m` before it confirms anything later, so the line numbers in them need no moving.
 
 Tabs are the client's own business: it keeps an id and a cursor position for each, and sends `B` to come back to one. The server keeps every file opened, with its unsaved edits, closed or not.
 
