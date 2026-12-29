@@ -1,0 +1,65 @@
+# Builds tscode-server as one file and tests it. For a tag such as v26.12 it goes into that
+# release too. The ELKS half is not here: ept has it.
+name: release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:        # by hand: build and test only
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, arch: x86_64 }
+          - { runner: ubuntu-24.04-arm, arch: arm64 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build the program on an old Linux, so that it runs on newer ones
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src -u "$(id -u):$(id -g)" -e HOME=/tmp/home python:3.13-bullseye sh -ec '
+            python -m venv /tmp/venv
+            . /tmp/venv/bin/activate
+            pip install --quiet pyinstaller==6.22.3
+            make dist/tscode-server'
+      - run: make dist/tscode-server.pyz
+      - name: Test both
+        run: |
+          make test TSCODE_SERVER=dist/tscode-server
+          make test TSCODE_SERVER=dist/tscode-server.pyz
+      - run: mv dist/tscode-server dist/tscode-server-linux-${{ matrix.arch }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/tscode-server-linux-${{ matrix.arch }}
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        if: matrix.arch == 'x86_64'
+        with:
+          name: pyz
+          path: dist/tscode-server.pyz
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: files
+          merge-multiple: true
+      - name: Add them to the release, making it if there is none
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --verify-tag --generate-notes
+          gh release upload "$TAG" files/* --clobber

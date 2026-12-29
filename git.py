@@ -4,22 +4,24 @@ import os
 import re
 import shlex
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
 
 NOTHING, COMMIT, COMMIT_ALL, PUSH, PULL, BUSY = range(6)       # what the panel's button does
 
-# git starts this to ask something; it passes the question on to us
-ASK = """import socket, sys
-s = socket.socket(socket.AF_UNIX)
-s.connect(sys.argv[1])
-s.sendall(sys.argv[2].encode() + b"\\0")
-a = b"".join(iter(lambda: s.recv(4096), b""))
-if a[:1] != b"+":
-    sys.exit(1)
-sys.stdout.buffer.write(a[1:] + b"\\n")
-"""
+
+def pass_on(at, question):
+    """git starts the server again, with --ask, to ask something: pass the question on to
+    the one that is running, and print the answer"""
+    s = socket.socket(socket.AF_UNIX)
+    s.connect(at)
+    s.sendall(question.encode("utf-8", "replace") + b"\0")
+    answer = b"".join(iter(lambda: s.recv(4096), b""))
+    if answer[:1] != b"+":
+        sys.exit(1)
+    sys.stdout.buffer.write(answer[1:] + b"\n")
 
 
 class State:
@@ -91,8 +93,10 @@ class Repo:
         self.dir = tempfile.TemporaryDirectory(prefix="tscode-git-")
         at, script = os.path.join(self.dir.name, "s"), os.path.join(self.dir.name, "ask")
         self.listener = await asyncio.start_unix_server(self.asked, at)
+        # as a binary we are the executable; otherwise Python is, and has to be given the script or zip
+        us = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, "-I", os.path.realpath(sys.argv[0])]
         with open(script, "w") as f:
-            f.write(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -I -c {shlex.quote(ASK)} {shlex.quote(at)} \"$1\"\n")
+            f.write(f"#!/bin/sh\nexec {shlex.join([*us, '--ask', at])} \"$1\"\n")
         os.chmod(script, 0o700)
         self.env.update(GIT_ASKPASS=script, SSH_ASKPASS=script, SSH_ASKPASS_REQUIRE="force")
         self.env.setdefault("DISPLAY", ":0")            # older ssh asks this way only with a display

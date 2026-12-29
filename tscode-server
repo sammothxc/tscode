@@ -1356,4 +1356,13 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    if getattr(sys, "frozen", False):
+        # PyInstaller points this at the libraries it brings; git and the shell need the PC's own
+        own = os.environ.pop("LD_LIBRARY_PATH_ORIG", None)
+        os.environ.pop("LD_LIBRARY_PATH", None)
+        if own is not None:
+            os.environ["LD_LIBRARY_PATH"] = own
+    if sys.argv[1:2] == ["--ask"] and len(sys.argv) == 4:
+        git.pass_on(*sys.argv[2:])
+    else:
+        asyncio.run(main())
