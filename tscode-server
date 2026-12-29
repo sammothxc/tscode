@@ -4,6 +4,7 @@ the ELKS machine draws and edits. See PROTOCOL.md."""
 import argparse
 import asyncio
 import functools
+import hashlib
 import hmac
 import os
 import secrets
@@ -20,7 +21,7 @@ import highlight  # noqa: E402
 import terminal  # noqa: E402
 
 print = functools.partial(print, flush=True)
-VERSION = 5
+VERSION = 6
 LMAX = 250              # longest line the client can edit
 NEAR = 250              # lines this far from the last request are forgotten
 MAX_LINES = 32000
@@ -98,9 +99,9 @@ class Doc:
         try:
             with open(self.path, "rb") as f:
                 data = f.read()
-            self.stamp = self.disk_stamp()
+            self.stamp, self.known = self.disk_stamp(), hashlib.sha1(data).digest()
         except FileNotFoundError:
-            data, self.stamp = b"", None
+            data, self.stamp, self.known = b"", None, None
         if b"\0" in data:
             raise ValueError("That is a binary file")
         crlf = data.count(b"\r\n")
@@ -122,6 +123,26 @@ class Doc:
         except FileNotFoundError:
             return False
 
+    def conflict(self):
+        """-> True if the PC has a different version. A file only touched, or changed to
+        just what is here, is no matter for the user."""
+        if not self.changed_on_disk():
+            return False
+        try:
+            stamp = self.disk_stamp()
+            with open(self.path, "rb") as f:
+                data = f.read()
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        if data == self.eol.join(self.lines):
+            self.dirty = False
+        elif hashlib.sha1(data).digest() != self.known:
+            return True
+        self.stamp, self.known = stamp, hashlib.sha1(data).digest()
+        return False
+
     def keep(self):
         """the server is stopping: put unsaved work beside the file, not over it"""
         n, path = 1, self.path + ".unsaved"
@@ -132,10 +153,10 @@ class Doc:
         print("Unsaved work kept in", path)
 
     def save(self):
-        tmp = f"{self.path}.tscode-{os.getpid()}"
+        tmp, data = f"{self.path}.tscode-{os.getpid()}", self.eol.join(self.lines)
         try:
             with open(tmp, "xb") as f:
-                f.write(self.eol.join(self.lines))
+                f.write(data)
                 f.flush()
                 os.fsync(f.fileno())
             if os.path.exists(self.path):
@@ -144,7 +165,7 @@ class Doc:
         finally:
             if os.path.exists(tmp):
                 os.unlink(tmp)
-        self.stamp, self.dirty = self.disk_stamp(), False
+        self.stamp, self.known, self.dirty = self.disk_stamp(), hashlib.sha1(data).digest(), False
 
     def colors(self):
         state, out = "", []
@@ -161,7 +182,7 @@ class Session:
         self.out = bytearray()
         self.doc = None
         self.have = []          # colors the client has for each line; None if not loaded
-        self.warned = False
+        self.asked = None       # the version on the PC that the user was asked about
         self.poke = asyncio.Event()     # look at git now
         self.asked_git = False
         self.branch, self.marks, self.shown = "", {}, None
@@ -199,22 +220,57 @@ class Session:
         for n in self.opened.get(doc, ()):
             self.send("d", struct.pack("<H", n))
 
-    def open(self, path, switch=False):
-        doc = self.server.open(path)
-        self.warned = False
-        self.doc, self.have = doc, [None] * len(doc.lines)
+    def open(self, path, switch=False, reload=True):
+        doc = self.server.open(path, reload)
         rel = os.path.relpath(doc.path, self.server.root)
         for i, ch in enumerate(rel):                    # show where it is in the list
             if ch == "/" and not switch:
                 self.server.expanded.add(rel[:i + 1])
-        name = rel.encode("ascii", "replace")
-        n = self.number(path if switch else rel)
-        self.opened.setdefault(doc, set()).add(n)
-        self.send("o", struct.pack("<HBBH", len(doc.lines), doc.dirty, doc.tabs, n) + name[-60:])
+        self.present(doc, self.number(path if switch else rel))
         if doc.dirty and not switch:
             self.message("Restored your unsaved changes")
         elif doc.stamp is None:
             self.message("New file")
+        self.check()
+
+    def present(self, doc, n):
+        """the client is to show this from now on"""
+        self.doc, self.have, self.this, self.asked = doc, [None] * len(doc.lines), n, None
+        self.opened.setdefault(doc, set()).add(n)
+        name = os.path.relpath(doc.path, self.server.root).encode("ascii", "replace")
+        self.send("o", struct.pack("<HBBH", len(doc.lines), doc.dirty, doc.tabs, n) + name[-60:])
+
+    def check(self, again=False):
+        """-> True if the PC has another version of the open file; asks the user which one to keep"""
+        dirty = self.doc.dirty
+        if not self.doc.conflict():
+            if dirty and not self.doc.dirty:
+                self.saved(self.doc)
+                self.list()
+            return False
+        stamp = self.doc.disk_stamp()
+        if again or stamp != self.asked:
+            self.asked = stamp
+            self.send("q", struct.pack("<H", self.this))
+        return True
+
+    def answer(self, overwrite):
+        doc = self.doc
+        try:
+            if overwrite:
+                doc.save()
+                self.saved(doc)
+                self.message("Saved")
+            elif os.path.exists(doc.path):
+                doc.load()
+                self.present(doc, self.this)
+            else:
+                self.message("That file is gone")
+        except (OSError, ValueError) as e:
+            self.message(str(getattr(e, "strerror", None) or e))
+        self.poke.set()
+        self.info()
+        self.list()
 
     def info(self):
         """keep the branch and language in the client's status bar right"""
@@ -255,7 +311,7 @@ class Session:
             self.send("l", out)
             self.listed = out
 
-    def enter(self, number):
+    def enter(self, number, reload):
         """a row was chosen: open the file, or open or close the folder"""
         if not 0 < number <= len(self.paths):
             raise ValueError("no such row")
@@ -267,7 +323,7 @@ class Session:
         try:
             if not os.path.exists(full) and os.path.realpath(full) not in self.server.docs:
                 raise ValueError("That file is gone")
-            self.open(path, switch=True)
+            self.open(path, True, reload)
             self.poke.set()
         except (OSError, ValueError) as e:
             self.message(str(getattr(e, "strerror", None) or e))
@@ -334,17 +390,17 @@ class Session:
             for d in self.server.docs.values():         # auto save may be on now
                 self.server.edited(d)
             return
-        if kind == "E":
-            self.enter(a[0] | a[1] << 8)
+        if kind == "A":
+            self.answer(a[0] == 1)
+            return
+        if kind in "EB":
+            self.enter(a[0] | a[1] << 8, kind == "E")
             self.info()
             self.list()
             return
         if kind == "S":
-            if doc.changed_on_disk() and not self.warned:
-                self.warned = True
-                self.message("The file changed on the PC. Save again to overwrite it")
+            if self.check(again=True):
                 return
-            self.warned = False
             try:
                 doc.save()
                 self.poke.set()
@@ -426,11 +482,20 @@ class Session:
             self.open(path.decode("latin-1"))
         except (OSError, ValueError) as e:
             return self.send("x", str(getattr(e, "strerror", None) or e).encode("ascii", "replace")[:76])
-        watch = asyncio.create_task(self.watch())
+        tasks = [asyncio.create_task(t) for t in (self.watch(), self.guard())]
         try:
             await self.edit()
         finally:
-            watch.cancel()
+            for t in tasks:
+                t.cancel()
+
+    async def guard(self):
+        while True:
+            await asyncio.sleep(1)
+            try:
+                self.check()
+            except OSError:                             # it went away as we looked
+                pass
 
     async def edit(self):
         while True:
@@ -474,15 +539,19 @@ class Server:
         name = os.path.basename(doc.path)[:20]
         if doc.stamp and not os.path.exists(doc.path):
             problem = f"Not auto saved: {name} is gone from the PC. Ctrl-S restores it"
-        elif doc.changed_on_disk():
-            problem = f"Not auto saved: {name} changed on the PC. Ctrl-S overwrites it"
+        elif doc.conflict():
+            if s and s.doc is doc and doc.disk_stamp() != s.asked:
+                s.check()
+                return False
+            problem = f"Not auto saved: {name} changed on the PC. Ctrl-S to choose"
+        elif not doc.dirty:                             # the PC has just this already
+            pass
         else:
             try:
                 doc.save()
             except OSError as e:
                 problem = f"{name} not auto saved: {e.strerror}"
         if s and s.doc and problem:
-            s.warned = s.warned or s.doc is doc
             s.message(problem)
         elif s and s.doc:
             s.saved(doc)
@@ -526,7 +595,7 @@ class Server:
             self.current.w.close()                      # the newest connection wins
         self.current = session
 
-    def open(self, path):
+    def open(self, path, reload=True):
         full = os.path.realpath(os.path.join(self.root, path))
         if os.path.commonpath([full, self.root]) != self.root:
             raise ValueError("That is outside the project folder")
@@ -535,7 +604,7 @@ class Server:
         if not os.path.isdir(os.path.dirname(full)):
             raise ValueError("No such folder")
         doc = self.docs.get(full)
-        if doc and not doc.dirty and doc.changed_on_disk():
+        if doc and reload and not doc.dirty and doc.changed_on_disk():
             doc.load()
         if not doc:
             doc = self.docs[full] = Doc(full)
