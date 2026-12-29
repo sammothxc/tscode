@@ -7,6 +7,7 @@ import functools
 import hashlib
 import hmac
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -21,10 +22,16 @@ import highlight  # noqa: E402
 import terminal  # noqa: E402
 
 print = functools.partial(print, flush=True)
-VERSION = 6
+VERSION = 7
 LMAX = 250              # longest line the client can edit
 NEAR = 250              # lines this far from the last request are forgotten
 MAX_LINES = 32000
+UNDO_STEPS = 1000
+SEARCH_TIME = 3.0       # seconds at most for one search
+MAX_HITS = 5000
+MAX_SEARCHED = 4 << 20  # larger files are left out
+NO_ROW = 0xFFFF
+TYPING_PAUSE = 2.0      # seconds; typing on after this is a new step to undo
 GIT_EVERY = 5           # seconds between looks at git and the folders
 LIST_ROWS = 22          # file list rows on the client's screen
 MAX_LIST = 5000
@@ -87,6 +94,25 @@ async def git_status(folder):
     return head + "*" * bool(marks), marks
 
 
+def split_lines(data):
+    """-> (what ends them, lines)"""
+    crlf = data.count(b"\r\n")
+    eol = b"\r\n" if crlf and crlf == data.count(b"\n") else b"\n"
+    return eol, data.split(eol)
+
+
+class TooLong(ValueError):
+    pass
+
+
+class Step:
+    """an edit that can be undone: at line first, old became new"""
+
+    def __init__(self, first, old, new, before, after, typed, when):
+        self.first, self.old, self.new, self.before, self.after = first, old, new, before, after
+        self.typed, self.time = typed, when
+
+
 class Doc:
     """One open file. Lines are bytes, so whatever encoding it has survives."""
 
@@ -104,12 +130,11 @@ class Doc:
             data, self.stamp, self.known = b"", None, None
         if b"\0" in data:
             raise ValueError("That is a binary file")
-        crlf = data.count(b"\r\n")
-        self.eol = b"\r\n" if crlf and crlf == data.count(b"\n") else b"\n"
-        self.lines = data.split(self.eol)
+        self.eol, self.lines = split_lines(data)
         if len(self.lines) > MAX_LINES:
             raise ValueError("That file has too many lines")
         self.dirty = False
+        self.undone, self.done = [], []     # steps to redo and undo
         self.lang = highlight.language(self.path, self.lines[0][:80].decode("latin-1"))
         self.tabs = sum(l[:1] == b"\t" for l in self.lines) > sum(l[:2] == b"  " for l in self.lines)
 
@@ -142,6 +167,42 @@ class Doc:
             return True
         self.stamp, self.known = stamp, hashlib.sha1(data).digest()
         return False
+
+    def change(self, first, count, new, before, after, typed=None):
+        """Every edit goes through here: put new in place of count lines. before and after
+        are the cursor's places, for undo. typed is what was typed, or b"" for deleting;
+        a run of either is undone in one go, but not more than a word."""
+        old = self.lines[first:first + count]
+        if len(self.lines) - len(old) + len(new) > MAX_LINES:
+            raise TooLong("That would be too many lines")
+        self.lines[first:first + count] = new
+        self.undone.clear()
+        now, last = time.monotonic(), self.done[-1] if self.done else None
+        if (last and typed is not None and last.typed is not None and bool(typed) == bool(last.typed)
+                and before == last.after and now - last.time < TYPING_PAUSE
+                and last.first <= first and first + count <= last.first + len(last.new)
+                and not (last.typed[-1:].isspace() and not typed[:1].isspace())):
+            at = first - last.first
+            last.new[at:at + count] = new
+            last.after, last.typed, last.time = after, typed, now
+            return
+        self.done.append(Step(first, old, list(new), before, after, typed, now))
+        del self.done[:-UNDO_STEPS]
+
+    def step_back(self, redo):
+        """undo or redo -> (first line, lines gone, lines new, cursor), or None"""
+        source, target = (self.undone, self.done) if redo else (self.done, self.undone)
+        if not source:
+            return None
+        s = source.pop()
+        target.append(s)
+        s.typed = None                                  # typing on is a new step
+        if self.done:
+            self.done[-1].typed = None
+        gone, new, cursor = (s.old, s.new, s.after) if redo else (s.new, s.old, s.before)
+        self.lines[s.first:s.first + len(gone)] = new
+        self.dirty = hashlib.sha1(self.eol.join(self.lines)).digest() != self.known
+        return s.first, len(gone), len(new), cursor
 
     def keep(self):
         """the server is stopping: put unsaved work beside the file, not over it"""
@@ -190,6 +251,12 @@ class Session:
         self.listed = None      # what it was last sent
         self.ids, self.paths = {}, []   # the numbers it knows paths by
         self.opened = {}        # doc -> the numbers it was opened by
+        self.query = None       # what was searched for, and whether in all files
+        self.hits = {}          # path -> [(line, column)]
+        self.hits_stale = False # the file on screen changed since
+        self.hit_top = 0        # first row of them on the client's screen
+        self.hit_room = 0       # rows it has for them
+        self.hits_sent = None
         self.term_rows = 0      # height of the client's terminal panel, 0 when hidden
         self.term_shown = {}    # what is on it
         self.term_busy = False  # the client has not drawn the last change yet
@@ -236,6 +303,7 @@ class Session:
     def present(self, doc, n):
         """the client is to show this from now on"""
         self.doc, self.have, self.this, self.asked = doc, [None] * len(doc.lines), n, None
+        self.hits_stale = True
         self.opened.setdefault(doc, set()).add(n)
         name = os.path.relpath(doc.path, self.server.root).encode("ascii", "replace")
         self.send("o", struct.pack("<HBBH", len(doc.lines), doc.dirty, doc.tabs, n) + name[-60:])
@@ -365,6 +433,275 @@ class Session:
         if not term.running():
             self.term_rows = 0
 
+    def show_change(self, first, gone, new, cursor):
+        """tell the client that lines are different, and where its cursor goes"""
+        doc = self.doc
+        self.have[first:first + gone] = [None] * new
+        line, col = cursor
+        self.send("e", struct.pack("<HHHHBB", first, gone, new, line, min(col, LMAX), doc.dirty))
+        if new:                                         # it will want these at once
+            a = max(first, line - 20)
+            self.send_lines(a, min(first + new, a + 40) - a)
+
+    def edit_lines(self, first, count, new, before, after):
+        self.doc.change(first, count, new, before, after)
+        self.doc.dirty = True
+        self.show_change(first, count, len(new), after)
+        self.touched()
+
+    def touched(self):
+        self.hits_stale = True
+        self.server.edited(self.doc)
+        self.list()
+
+    def send_lines(self, first, count):
+        runs = self.doc.colors()
+        for i in range(first, min(first + count, len(self.doc.lines))):
+            line = self.doc.lines[i]
+            text = line[:LMAX]
+            self.have[i] = runs[i]
+            self.send("t", struct.pack("<HBB", i, len(line) > LMAX, len(text)) + text + runs[i])
+
+    def span(self, a):
+        """two places from a frame; a column past the end of the line means its end"""
+        l1, c1, l2, c2 = struct.unpack("<HBHB", a)
+        lines = self.doc.lines
+        if not l1 <= l2 < len(lines):
+            raise ValueError("line out of range")
+        c1, c2 = min(c1, len(lines[l1])), min(c2, len(lines[l2]))
+        if l1 == l2 and c1 > c2:
+            raise ValueError("column out of range")
+        return l1, c1, l2, c2
+
+    def put_text(self, span, text):
+        """put these lines of text in place of a span"""
+        l1, c1, l2, c2 = span
+        lines, new = self.doc.lines, list(text)
+        col = len(new[-1]) + (c1 if len(new) == 1 else 0)
+        new[0] = lines[l1][:c1] + new[0]
+        new[-1] += lines[l2][c2:]
+        self.edit_lines(l1, l2 - l1 + 1, new, (l2, c2), (l1 + len(new) - 1, col))
+
+    def clip(self, what, span):
+        """0 copies, 1 cuts, 2 deletes"""
+        l1, c1, l2, c2 = span
+        if what < 2:
+            text = self.doc.lines[l1:l2 + 1]
+            text[-1] = text[-1][:c2]
+            text[0] = text[0][c1:]
+            self.server.clipboard = text
+        if what:
+            self.put_text(span, [b""])
+        if what < 2:
+            n = len(text) - (not text[-1])
+            self.message(("Cut" if what else "Copied") + (f" {n} lines" if n > 1 else ""))
+
+    def comment(self, l1, l2, line, col):
+        """turn the lines into comments, or back if they all are"""
+        doc, mark = self.doc, highlight.LINE_COMMENT.get(self.doc.lang)
+        if not l1 <= l2 < len(doc.lines) or not line < len(doc.lines):
+            raise ValueError("line out of range")
+        old = doc.lines[l1:l2 + 1]
+        full = [l for l in old if l.strip()]
+        if not mark or not full:
+            self.message("Nothing to comment out" if mark else "No line comments in this kind of file")
+            return
+        off = all(l.lstrip().startswith(mark) for l in full)
+        indent = min(len(l) - len(l.lstrip()) for l in full)
+        new = []
+        for l in old:
+            at = len(l) - len(l.lstrip()) if off else indent
+            if l.strip() and off:
+                l = l[:at] + l[at + len(mark):].removeprefix(b" ")
+            elif l.strip():
+                l = l[:at] + mark + b" " + l[at:]
+            new.append(l)
+        after = col
+        if l1 <= line <= l2 and col >= indent:
+            after = max(indent, col + len(new[line - l1]) - len(old[line - l1]))
+        self.edit_lines(l1, len(old), new, (line, col), (line, after))
+
+    def search(self, text, everywhere, line, col, room):
+        """look for text, whatever its capitals, in this file or in all; the client gets
+        the rows from the first match after its cursor"""
+        if not text:
+            raise ValueError("nothing to search for")
+        self.query, self.hits, self.hit_room = (text, everywhere), {}, room
+        here, more = self.path_of(self.doc), False
+        if everywhere:
+            end, count = time.monotonic() + SEARCH_TIME, 0
+            for path in self.server.files():
+                more = count >= MAX_HITS or time.monotonic() > end
+                if more:
+                    break
+                found = self.matches(path)
+                if found:
+                    self.hits[path] = found
+                    count += len(found)
+        else:
+            self.hits[here] = self.matches(here)
+        self.hits_stale = False
+        self.send_hits(self.row_after(here, line, col))
+        if not self.count_hits():
+            self.message("Not found")
+        elif more:
+            self.message("Too much to look through: this is not all of it")
+
+    def path_of(self, doc):
+        return os.path.relpath(doc.path, self.server.root)
+
+    def matches(self, path):
+        """-> [(line, column)] in one file, as it is with its unsaved edits"""
+        text = self.query[0].lower()
+        doc = self.server.docs.get(os.path.realpath(os.path.join(self.server.root, path)))
+        if doc and (doc is self.doc or doc.dirty):
+            lines = doc.lines
+        else:
+            try:
+                if os.path.getsize(os.path.join(self.server.root, path)) > MAX_SEARCHED:
+                    return []
+                with open(os.path.join(self.server.root, path), "rb") as f:
+                    data = f.read()
+            except OSError:
+                return []
+            if b"\0" in data or text not in data.lower():
+                return []
+            lines = split_lines(data)[1]
+        found = []
+        for i, l in enumerate(lines):
+            l = l.lower()
+            x = l.find(text)
+            while x >= 0:
+                found.append((i, x))
+                x = l.find(text, x + len(text))
+        return found
+
+    def count_hits(self):
+        return sum(map(len, self.hits.values()))
+
+    def hit_rows(self):
+        """-> [(path, line, column)] as listed; line is None for a file's name above its matches"""
+        rows = []
+        for path in sorted(self.hits, key=str.lower):
+            if self.query[1] and self.hits[path]:
+                rows.append((path, None, 0))
+            rows += [(path, *at) for at in self.hits[path]]
+        return rows[:NO_ROW - 1]
+
+    def row_after(self, path, line, col):
+        """the row of the first match from this place on, going around the end"""
+        rows, first, inside = self.hit_rows(), None, None
+        for i, (p, l, c) in enumerate(rows):
+            if l is None:
+                continue
+            first = i if first is None else first
+            if p == path:
+                if (l, c) >= (line, col):
+                    return i
+                inside = i if inside is None else inside
+        return next((i for i in (inside, first) if i is not None), NO_ROW)
+
+    def send_hits(self, select=NO_ROW):
+        """send the rows of matches on the client's screen; select: it is to go to this one"""
+        if not self.query:
+            return
+        rows = self.hit_rows()
+        if select != NO_ROW:
+            self.hit_top = max(0, min(select - 3, len(rows) - self.hit_room))
+        out = struct.pack("<HHHH", len(rows), self.hit_top, min(self.count_hits(), 65535), select)
+        texts = {}
+        for path, line, col in rows[self.hit_top:self.hit_top + LIST_ROWS]:
+            if line is None:
+                text = path.encode("ascii", "replace")
+                text = text if len(text) < 20 else b"<" + text[-18:]
+            else:
+                if path not in texts:
+                    texts[path] = self.lines_of(path)
+                lines = texts[path]
+                text = lines[line][col:col + 14] if line < len(lines) else b""
+                text = bytes(ch if ch >= 32 else 32 for ch in text)
+            out += struct.pack("<HHBB", self.number(path), NO_ROW if line is None else line, min(col, LMAX), len(text)) + text
+        if out != self.hits_sent or select != NO_ROW:
+            self.send("f", out)
+            self.hits_sent = out
+
+    def lines_of(self, path):
+        full = os.path.realpath(os.path.join(self.server.root, path))
+        doc = self.server.docs.get(full)
+        if doc and (doc is self.doc or doc.dirty):
+            return doc.lines
+        try:
+            with open(full, "rb") as f:
+                return split_lines(f.read())[1]
+        except OSError:
+            return []
+
+    def update_hits(self):
+        """keep the matches in the file on screen right as it changes"""
+        if self.query and self.hits_stale:
+            here = self.path_of(self.doc)
+            if not self.query[1]:
+                self.hits = {}
+            self.hits[here] = self.matches(here)
+            self.send_hits()
+        self.hits_stale = False
+
+    def replace(self, everything, row, new):
+        """one match, or all that are listed"""
+        rows, text = self.hit_rows() if self.query else [], self.query[0] if self.query else b""
+        if everything:
+            paths, spot = [p for p in self.hits if self.hits[p]], None
+        elif row < len(rows) and rows[row][1] is not None:
+            paths, spot = [rows[row][0]], rows[row][1:]
+        else:
+            self.message("Choose a match first")
+            return
+        count, files, trouble = 0, 0, None
+        for path in paths:
+            try:
+                n = self.replace_in(path, text, new, spot)
+                count, files = count + n, files + bool(n)
+            except (OSError, ValueError) as e:
+                trouble = f"{os.path.basename(path)[:24]}: {getattr(e, 'strerror', None) or e}"
+            self.hits[path] = self.matches(path)
+        self.hits_stale = False
+        self.send_hits(self.row_after(paths[0], spot[0], spot[1] + len(new)) if spot else NO_ROW)
+        if everything or trouble or not count:
+            where = f" in {files} files" if files > 1 else ""
+            self.message(trouble or (f"Replaced {count}{where}" if count else "That has changed since"))
+        self.poke.set()
+        self.list()
+
+    def replace_in(self, path, text, new, spot):
+        """-> how many. A file that has not been opened here is saved at once; it can still be undone"""
+        doc = self.doc if path == self.path_of(self.doc) else self.server.open(path)
+        rx = re.compile(re.escape(text), re.I)
+        if spot:
+            line, col = spot
+            old = doc.lines[line] if line < len(doc.lines) else b""
+            if not rx.match(old, col):
+                return 0
+            first, lines, count = line, [old[:col] + new + old[col + len(text):]], 1
+            before, after = (line, col + len(text)), (line, col + len(new))
+        else:
+            done = [rx.subn(lambda m: new, l) for l in doc.lines]
+            changed = [i for i, (l, n) in enumerate(done) if n]
+            if not changed:
+                return 0
+            first, count = changed[0], sum(n for _, n in done)
+            lines = [l for l, _ in done[first:changed[-1] + 1]]
+            before = after = (first, 0)
+        if doc is self.doc:
+            self.edit_lines(first, len(lines), lines, before, after)
+            return count
+        keep = doc.dirty or self.opened.get(doc)
+        doc.change(first, len(lines), lines, before, after)
+        doc.dirty = True
+        if not keep:
+            doc.save()
+        self.server.edited(doc)
+        return count
+
     def op(self, kind, a):
         doc, lines, have = self.doc, self.doc.lines, self.have
         self.seq += 1
@@ -410,34 +747,69 @@ class Session:
             except OSError as e:
                 self.message(f"Not saved: {e.strerror}")
             return
+        if kind == "M":
+            self.hit_top = a[0] | a[1] << 8
+            self.hits_sent = None
+            self.send_hits()
+            return
+        if kind in "YVZCFW":                            # the client waits for what comes of these
+            try:
+                if kind == "Y":
+                    self.clip(a[0], self.span(a[1:]))
+                elif kind == "V":
+                    span = self.span(a)
+                    if self.server.clipboard:
+                        self.put_text(span, self.server.clipboard)
+                    else:
+                        self.message("Nothing to paste")
+                elif kind == "C":
+                    self.comment(*struct.unpack("<HHHB", a))
+                elif kind == "F":
+                    self.search(a[5:], a[0] == 1, a[1] | a[2] << 8, a[3], a[4])
+                elif kind == "W":
+                    self.replace(a[0] == 1, a[1] | a[2] << 8, a[3:])
+                else:
+                    done = doc.step_back(a[0] == 1)
+                    if done:
+                        self.show_change(*done)
+                        self.touched()
+                    else:
+                        self.message("Nothing to redo" if a[0] == 1 else "Nothing to undo")
+            except TooLong as e:
+                self.message(str(e))
+            return
         line = a[0] | a[1] << 8
         if line >= len(lines):
             raise ValueError("line out of range")
         if kind == "G":
-            runs = doc.colors()
             for i in range(len(have)):
                 if abs(i - line) > NEAR:
                     have[i] = None
-            for i in range(line, min(line + a[2], len(lines))):
-                text = lines[i][:LMAX]
-                have[i] = runs[i]
-                self.send("t", struct.pack("<HBB", i, len(lines[i]) > LMAX, len(text)) + text + runs[i])
+            self.send_lines(line, a[2])
             return
         if kind == "R":
             col, dele = a[2], a[3]
             if col + dele > len(lines[line]):
                 raise ValueError("column out of range")
-            lines[line] = lines[line][:col] + a[4:] + lines[line][col + dele:]
+            text, old = bytes(a[4:]), lines[line]
+            at = (line, col + dele)
+            if dele and not text and doc.done and doc.done[-1].after == (line, col):
+                at = (line, col)                        # the Delete key, again
+            doc.change(line, 1, [old[:col] + text + old[col + dele:]], at, (line, col + len(text)), text)
             have[line] = b"?"
         elif kind == "N":
-            lines[line:line + 1] = [lines[line][:a[2]], lines[line][a[2]:]]
+            col = min(a[2], len(lines[line]))
+            doc.change(line, 1, [lines[line][:col], lines[line][col:]], (line, col), (line + 1, 0), b"\n")
             have[line:line + 1] = [b"?", b"?"]
         elif kind == "J":
-            lines[line:line + 2] = [lines[line] + lines[line + 1]]
+            if line + 1 >= len(lines):
+                raise ValueError("line out of range")
+            doc.change(line, 2, [lines[line] + lines[line + 1]], (line + 1, 0), (line, len(lines[line])), b"")
             have[line:line + 2] = [b"?"]
         else:
             raise ValueError("unknown operation")
         self.server.edited(doc)
+        self.hits_stale = True
         if not doc.dirty:
             doc.dirty = True
             self.list()
@@ -503,6 +875,7 @@ class Session:
             while len(self.r._buffer) > 0:              # the rest of the batch
                 self.op(*await self.frame())
             self.refresh()
+            self.update_hits()
             self.send("a")
             self.flush()
             await self.w.drain()
@@ -516,6 +889,7 @@ class Server:
         self.current = None
         self.failures = 0
         self.auto = False       # auto save; the client says
+        self.clipboard = None   # lines
         self.term = terminal.Terminal(self.root, asyncio.get_running_loop(), self.term_changed) if term else None
 
     def term_changed(self):
@@ -578,6 +952,24 @@ class Server:
                     walk(path, depth + 1)
         walk("", 0)
         return rows
+
+    def files(self):
+        """-> paths to search: what git would have, or everything if there is no git"""
+        try:
+            p = subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", self.root, "ls-files", "-z", "-co", "--exclude-standard"],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=SEARCH_TIME)
+            found = None if p.returncode else {os.fsdecode(f) for f in p.stdout.split(b"\0") if f}
+        except (OSError, subprocess.TimeoutExpired):
+            found = None
+        if found is None:
+            found = []
+            for at, folders, names in os.walk(self.root):
+                folders[:] = [f for f in folders if f != ".git"]
+                found += [os.path.relpath(os.path.join(at, f), self.root) for f in names]
+        for path in sorted(found, key=str.lower):
+            full = os.path.join(self.root, path)
+            if os.path.isfile(full) and os.path.commonpath([os.path.realpath(full), self.root]) == self.root:
+                yield path
 
     async def check(self, code):
         if self.failures >= 10:

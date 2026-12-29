@@ -24,7 +24,7 @@
 #include <arpa/inet.h>
 #include "core.h"
 
-#define VERSION  6
+#define VERSION  7
 #define PORT     8088
 #define COLS     80
 #define ROWS     25
@@ -50,12 +50,12 @@ enum { K_UP = 256, K_DOWN, K_LEFT, K_RIGHT, K_HOME, K_END, K_PGUP, K_PGDN, K_INS
 #define ESC     27
 
 /* ---- themes: attributes for the 8 color classes, then the frame ---- */
-enum { S_BAR = 8, S_SEL, S_NUM, S_CURNUM, S_STATUS, S_BOX, S_HOT, S_COUNT };
+enum { S_BAR = 8, S_SEL, S_NUM, S_CURNUM, S_STATUS, S_BOX, S_HOT, S_MARK, S_COUNT };
 static const unsigned char themes[3][S_COUNT] = {
-    /* text key  str  com  num  pre  func type  bar  sel   num  cur  stat box  hot */
-    { 0x07,0x09,0x06,0x02,0x0A,0x0D,0x0E,0x0B, 0x70,0x0F,0x08,0x0F,0x1F,0x30, 0x74 },   /* color */
-    { 0x07,0x0F,0x07,0x08,0x07,0x0F,0x07,0x0F, 0x70,0x0F,0x08,0x0F,0x70,0x70, 0x7F },   /* shades */
-    { 0x07,0x0F,0x07,0x07,0x07,0x0F,0x07,0x01, 0x70,0x0F,0x07,0x0F,0x70,0x70, 0x78 },   /* MDA: 1 is underlined */
+    /* text key  str  com  num  pre  func type  bar  sel   num  cur  stat box  hot  marked */
+    { 0x07,0x09,0x06,0x02,0x0A,0x0D,0x0E,0x0B, 0x70,0x0F,0x08,0x0F,0x1F,0x30, 0x74,0x1F },   /* color */
+    { 0x07,0x0F,0x07,0x08,0x07,0x0F,0x07,0x0F, 0x70,0x0F,0x08,0x0F,0x70,0x70, 0x7F,0x70 },   /* shades */
+    { 0x07,0x0F,0x07,0x07,0x07,0x0F,0x07,0x01, 0x70,0x0F,0x07,0x0F,0x70,0x70, 0x78,0x70 },   /* MDA: 1 is underlined */
 };
 static const char *const theme_names[3] = { "Color", "Shades", "Mono" };
 static const unsigned char *th;
@@ -67,13 +67,45 @@ static int sock = -1, online;
 static char name[64], status[80];
 static char branch[24], lang[12];       /* for the status bar, from the PC */
 static int tabs, opened, help;
-static int waiting;             /* asked for another file: nothing may be queued until it is here */
+enum { W_FILE = 1, W_EDIT };
+static int waiting;             /* asked for another file, or an edit that the PC makes: queue nothing until it is here */
 static int held[32], nheld;     /* keys typed meanwhile */
 
 static unsigned cy, cx, want;   /* cursor line, column, column to return to */
 static unsigned top, left;      /* first line and screen column shown */
 static unsigned char stale[ROWS], fstale[ROWS];  /* rows to redraw: text, file list */
 static int curx = -1, cury = -1;
+static int settle;              /* the cursor went to a line that is not here yet */
+static int jumping;             /* scroll sideways no more than needed */
+
+/* ---- selection: from the anchor to the cursor ---- */
+enum { M_NONE, M_MOVING, M_FOUND, M_ALL };      /* moving extends it; a match, or everything: moving ends it */
+static int marked;
+static unsigned ay, ax;
+#define EOL 255                 /* as a column: the end of the line, however long */
+
+/* ---- search: a side panel in the file list's place. The PC searches and keeps the matches ---- */
+enum { FILES, SEARCH };
+static int side;                /* what the side panel shows */
+static int under;               /* its width before the search took its place */
+enum { I_FIND, I_SCOPE, I_REPLACE, I_WITH, I_ALL, I_HITS };
+static int item;                /* the part of it that has the keys */
+static int all_files, replacing, searched;      /* searched: the matches are for what is in the box */
+static int sure;                /* asked whether to replace in all files */
+#define HTOP  (FTOP + (replacing ? 6 : 4))      /* first match on screen, under the count */
+#define HROWS (BOTTOM - HTOP)
+#define NOROW 0xFFFFu
+static struct { unsigned id, line; unsigned char col; char text[20]; } hits[ROWS];     /* line NOROW: a file's name */
+static unsigned htop, hsel, htotal, hcount;
+static int hask, hshow, hjump;  /* rows need asking for; show the match when they come; go to the one the PC picks */
+static int landing;             /* a match to go to when its file is here */
+static unsigned landline, landcol;
+
+/* ---- text typed in a box ---- */
+static int prompt;              /* go to line, on the bottom line */
+static int fresh;               /* typing starts over */
+#define FIELD 40
+static char seek[FIELD + 1], with[FIELD + 1], where[6];
 
 /* ---- tabs: only the one on screen has its lines here, the rest are a name and a place ---- */
 #define TABS 10
@@ -110,7 +142,7 @@ static int trow, tcol;          /* its cursor */
 /* ---- menus: choosing an item is the same as pressing its key ---- */
 #define MENUS    5
 #define MENUW    20             /* width of an open menu */
-#define MENUROWS 6              /* most items in one */
+#define MENUROWS 11              /* most items in one */
 static const struct menu {
     const char *title;
     unsigned char x, n;         /* screen column, items */
@@ -119,8 +151,13 @@ static const struct menu {
     { " File ",  0, 5, { { " New tab        ^T", CTRL('T'), 'N' }, { " Close tab      ^W", CTRL('W'), 'C' },
                       { " Save           ^S", CTRL('S'), 'S' }, { " Settings       F2", K_F2, 'e' },
                       { " Quit           ^Q", CTRL('Q'), 'Q' } } },
-    { " Edit ",  6, 0 },
-    { " View ", 12, 6, { { " File list   Alt-B", ALT('B'), 'F' }, { " Terminal    Alt-C", ALT('C'), 'T' },
+    { " Edit ",  6, 11, { { " Undo           ^Z", CTRL('Z'), 'U' }, { " Redo           ^Y", CTRL('Y'), 'R' },
+                      { " Cut            ^X", CTRL('X'), 't' }, { " Copy           ^C", CTRL('C'), 'C' },
+                      { " Paste          ^V", CTRL('V'), 'P' }, { " Select      Alt-S", ALT('S'), 'S' },
+                      { " Select all     ^A", CTRL('A'), 'a' }, { " Find, replace  ^F", CTRL('F'), 'F' },
+                      { " Go to line     ^G", CTRL('G'), 'G' }, { " Comment lines  ^/", CTRL('/'), 'm' } } },
+    { " View ", 12, 7, { { " File list   Alt-B", ALT('B'), 'F' }, { " Search     Ctrl-F", CTRL('F'), 'S' },
+                      { " Terminal    Alt-C", ALT('C'), 'T' },
                       { " Text        Alt-T", ALT('T'), 'x' }, { " Next tab       F4", K_F4, 'N' },
                       { " Previous tab   F3", K_F3, 'P' }, { " Help           F1", K_F1, 'H' } } },
     { " Git ",  18, 0 },
@@ -205,11 +242,29 @@ static unsigned col_at(Line *w, unsigned x)
     return i;
 }
 
+/* the selection in order; columns c1 to before c2 */
+static void span(unsigned *l1, unsigned *c1, unsigned *l2, unsigned *c2)
+{
+    if (marked == M_ALL) { *l1 = *c1 = 0; *l2 = total - 1; *c2 = EOL; }
+    else if (ay < cy || (ay == cy && ax <= cx)) { *l1 = ay; *c1 = ax; *l2 = cy; *c2 = cx; }
+    else { *l1 = cy; *c1 = cx; *l2 = ay; *c2 = ax; }
+}
+
+static void unmark(void)
+{
+    unsigned l1, c1, l2, c2;
+    if (!marked) return;
+    span(&l1, &c1, &l2, &c2);
+    ui_lines(l1, l2);
+    marked = M_NONE;
+}
+
 static void draw_line(int row)
 {
     unsigned l = top + row - TOP, x = 0, i, end = left + TEXTCOLS;
     unsigned __far *v = video + row * COLS + panel;
     unsigned blank = (unsigned)th[0] << 8 | ' ';
+    unsigned from = 1, to = 0, mark = (unsigned)th[S_MARK] << 8;   /* characters selected */
     char num[GUTTER + 1];
     Line *w;
 
@@ -219,18 +274,28 @@ static void draw_line(int row)
     put_text(row, panel, num, GUTTER, th[l == cy ? S_CURNUM : S_NUM]);
     v += GUTTER;
     w = core_line(l);
+    if (marked && l < total) {
+        unsigned l1, c1, l2, c2;
+        span(&l1, &c1, &l2, &c2);
+        if (l >= l1 && l <= l2) {
+            from = l == l1 ? c1 : 0;
+            to = l == l2 ? c2 : EOL + 1;
+        }
+    }
     if (w) {
         unsigned char *t = w->p, *c = w->p + w->cap;
         for (i = 0; i < w->n && x < end; i++) {
-            unsigned a = (unsigned)th[c[i]] << 8;
+            int in = i >= from && i < to;
+            unsigned a = in ? mark : (unsigned)th[c[i]] << 8;
             if (t[i] == '\t') {
-                do { if (x >= left) *v++ = blank; x++; } while (x % TABW && x < end);
+                do { if (x >= left) *v++ = in ? mark | ' ' : blank; x++; } while (x % TABW && x < end);
             } else {
                 if (x >= left) *v++ = a | t[i];
                 x++;
             }
         }
     }
+    if (to > EOL && w && x >= left && x < end) { *v++ = mark | ' '; x++; }       /* the line's end is in it too */
     if (x < left) x = left;
     while (x++ < end) *v++ = blank;
 }
@@ -272,6 +337,52 @@ static void draw_status(void)
     }
     put_text(ROWS - 1, x, status, COLS - n - x, a);
     put_text(ROWS - 1, COLS - n, right, n, a);
+}
+
+/* its end, if it does not fit */
+static const char *shown(const char *s, int w)
+{
+    int n = strlen(s);
+    return n >= w ? s + n - w + 1 : s;
+}
+
+static void draw_prompt(void)
+{
+    int a = th[S_STATUS];
+    put_text(ROWS - 1, 0, " Go to line:         Enter goes there, Esc closes", COLS, a);
+    put_text(ROWS - 1, 13, where, 6, th[S_SEL]);
+}
+
+static void box(int row, const char *s, const char *empty, int focus)
+{
+    put_text(row, 0, "", PANEL - 1, th[0]);
+    put_text(row, 1, *s || focus ? shown(s, PANEL - 3) : empty, PANEL - 3, th[S_BAR]);
+}
+
+static void draw_search(int row)
+{
+    char s[PANEL + 8];
+    int r = row - FTOP, here = infiles && item == r, a = th[0];
+    unsigned i;
+    put_text(row, PANEL - 1, "\263", 1, th[S_NUM]);
+    s[0] = 0;
+    if (r < 0) { strcpy(s, " SEARCH"); a = th[S_CURNUM]; }
+    else if (r == I_FIND) { box(row, seek, "Find...", here); return; }
+    else if (r == I_SCOPE) sprintf(s, " [%c] All files", all_files ? 'x' : ' ');
+    else if (r == I_REPLACE) sprintf(s, " [%c] Replace", replacing ? 'x' : ' ');
+    else if (replacing && r == I_WITH) { box(row, with, "Replace with...", here); return; }
+    else if (replacing && r == I_ALL) strcpy(s, " Replace all");
+    else if (row < HTOP) {
+        here = 0;
+        if (searched) sprintf(s, hcount ? " %u match%s" : " No matches", hcount, hcount == 1 ? "" : "es");
+        a = th[S_NUM];
+    } else {
+        i = row - HTOP;
+        here = infiles && item == I_HITS && htop + i == hsel;
+        if (hits[i].id && hits[i].line == NOROW) { sprintf(s, " %s", hits[i].text); a = th[S_CURNUM]; }
+        else if (hits[i].id) { number(s, hits[i].line + 1, 5); sprintf(s + 5, " %s", hits[i].text); }
+    }
+    put_text(row, 0, s, PANEL - 1, here ? th[S_BAR] : a);
 }
 
 static void draw_bar(void)
@@ -359,11 +470,16 @@ static void draw_help(void)
         "  F2       Settings",
         "  Ctrl-Q   Quit (the PC keeps unsaved edits)",
         "  Home End PgUp PgDn and arrows move",
+        "  Alt-S    Select: move to extend, Esc to stop",
+        "  Ctrl-C Ctrl-X Ctrl-V    Copy, cut, paste",
+        "  Ctrl-Z Ctrl-Y           Undo, redo",
+        "  Ctrl-F Ctrl-G           Search, go to line",
+        "  Ctrl-A Ctrl-/           Select all, comment",
         "",
         "  Press any key",
     };
     int i;
-    for (i = 0; i < 15; i++) put_text(5 + i, 16, text[i], 48, th[S_BOX]);
+    for (i = 0; i < 20; i++) put_text(3 + i, 16, text[i], 48, th[S_BOX]);
 }
 
 static void draw_settings(void)
@@ -384,7 +500,7 @@ static void draw_settings(void)
 /* not while the keys go to the terminal, or are for something else on top */
 static int ask_shown(void)
 {
-    return asking && !interm && !help && setting < 0 && menu < 0;
+    return asking && !interm && !prompt && !help && setting < 0 && menu < 0;
 }
 
 static void draw_ask(void)
@@ -410,11 +526,11 @@ static void draw(void)
     if (stale[0]) draw_bar();
     if (stale[1]) draw_tabs();
     for (r = 1; r < BOTTOM; r++) {
-        if (panel && fstale[r]) draw_file(r);
+        if (panel && fstale[r]) { if (side == SEARCH) draw_search(r); else draw_file(r); }
         if (r >= TOP && stale[r]) draw_line(r);
     }
     if (termh) for (r = 0; r <= TERMROWS; r++) if (tstale[r]) draw_term(r);
-    if (stale[ROWS - 1]) draw_status();
+    if (stale[ROWS - 1]) { if (prompt) draw_prompt(); else draw_status(); }
     memset(tstale, 0, sizeof(tstale));
     memset(stale, 0, ROWS);
     memset(fstale, 0, ROWS);
@@ -427,7 +543,13 @@ static void draw(void)
     x = panel + GUTTER + (w ? vcol(w, cx) - left : 0);
     y = TOP + cy - top;
     if (infiles) { x = 1; y = FTOP + fsel - ftop; }
+    if (infiles && side == SEARCH) {
+        y = item == I_HITS ? HTOP + hsel - htop : FTOP + item;
+        if (item == I_FIND) x += strlen(shown(seek, PANEL - 3));
+        else if (item == I_WITH) x += strlen(shown(with, PANEL - 3));
+    }
     if (interm) { x = tcol; y = BOTTOM + 1 + trow; }
+    if (prompt) { x = 13 + strlen(where); y = ROWS - 1; }
     if (ask_shown()) { x = ASKCOL + 1; y = choice < 0 ? ASKROW - 3 : ASKROW + choice; }
     if (setting >= 0) { x = SETCOL + 1; y = SETROW + setting; }
     if (menu >= 0) { x = menus[menu].x; y = 1 + sel; }
@@ -454,8 +576,8 @@ static void moved(unsigned oldy)
         ui_lines(cy, cy);
     }
     x = w ? vcol(w, cx) : 0;
-    if (x < left || x >= left + TEXTCOLS) {
-        left = x < TEXTCOLS ? 0 : x - TEXTCOLS / 2;
+    if (x < left || x >= left + TEXTCOLS || (jumping && left)) {
+        left = x < TEXTCOLS ? 0 : x - (jumping ? TEXTCOLS - 8 : TEXTCOLS / 2);
         redraw_text();
     }
     stale[ROWS - 1] = 1;
@@ -477,6 +599,23 @@ static void hmove(void)
     Line *w = core_line(cy);
     moved(cy);
     want = w ? vcol(w, cx) : 0;
+}
+
+/* anywhere in the file, with some lines around it if it was out of sight */
+static void jump(unsigned l, unsigned col)
+{
+    unsigned old = cy;
+    if (l >= total) l = total - 1;
+    if (l < top || l >= top + TEXTROWS) {
+        top = l > TEXTROWS / 2 ? l - TEXTROWS / 2 : 0;
+        redraw_text();
+    }
+    cy = l; cx = col;
+    settle = !core_line(l);
+    jumping = 1;
+    moved(old);
+    jumping = 0;
+    hmove();
 }
 
 /* ---- editing ---- */
@@ -537,6 +676,350 @@ static void delete(void)
     Line *w = core_line(cy);
     if (w && cx < w->n) edited(online && core_splice(cy, cx, 1, "", 0), cy);
     else if (cy + 1 < total) edited(online && core_join(cy), cy);
+}
+
+/* ---- edits the PC makes, as it has the whole file; it answers with the lines that changed ---- */
+
+static int ask_edit(int type, const unsigned char *a, unsigned n)
+{
+    if (!online || !core_put(type, a, n)) {
+        say(online ? "Cannot do that right now" : "The connection is gone: read only");
+        return 0;
+    }
+    waiting = W_EDIT;
+    if (status[0]) say("");
+    return 1;
+}
+
+static void two(unsigned char *p, unsigned v) { p[0] = v; p[1] = v >> 8; }
+
+static void put_span(unsigned char *p)
+{
+    unsigned l1 = cy, c1 = cx, l2 = cy, c2 = cx;
+    if (marked) span(&l1, &c1, &l2, &c2);
+    two(p, l1); p[2] = c1; two(p + 3, l2); p[5] = c2;
+}
+
+/* 0 copies, 1 cuts, 2 deletes the selection */
+static int clip(int what)
+{
+    unsigned char a[7];
+    if (!marked || (marked != M_ALL && ay == cy && ax == cx)) {
+        say("Nothing is selected. Alt-S, then move");
+        return 0;
+    }
+    a[0] = what;
+    put_span(a + 1);
+    if (!ask_edit('Y', a, 7)) return 0;
+    unmark();
+    return 1;
+}
+
+static void paste(void)
+{
+    unsigned char a[6];
+    put_span(a);
+    if (ask_edit('V', a, 6)) unmark();
+}
+
+static void comment(void)
+{
+    unsigned l1 = cy, c1, l2 = cy, c2 = 1;
+    unsigned char a[7];
+    if (marked) span(&l1, &c1, &l2, &c2);
+    if (l2 > l1 && !c2) l2--;                   /* nothing of the last line is in it */
+    two(a, l1); two(a + 2, l2); two(a + 4, cy); a[6] = cx;
+    if (ask_edit('C', a, 7)) unmark();
+}
+
+static void undo(int redo)
+{
+    unsigned char a = redo;
+    if (ask_edit('Z', &a, 1)) unmark();
+}
+
+/* a key for a box; 0 if it is not one that types */
+static int typed(char *s, int max, int k)
+{
+    int n = strlen(s);
+    if (k == 127 || (k != 8 && (k < 32 || k >= 256))) return 0;
+    if (fresh) n = 0;
+    else if (k == 8 && n) n--;
+    fresh = 0;
+    if (k != 8 && n < max) s[n++] = k;
+    s[n] = 0;
+    return 1;
+}
+
+/* a key while asked for a line; returns it if it is for something else, which closes this */
+static int prompt_key(int k)
+{
+    stale[ROWS - 1] = 1;
+    if (k == '\r' || k == '\n') {
+        unsigned long l = atol(where);
+        prompt = 0;
+        if (l) jump(l > total ? total - 1 : (unsigned)l - 1, 0);
+        return 0;
+    }
+    if (k == 8 || (k >= '0' && k <= '9')) { typed(where, 5, k); return 0; }
+    if ((k >= 32 && k < K_F1) || k == CTRL('G')) return 0;
+    prompt = 0;
+    return k == ESC ? 0 : k;
+}
+
+/* ---- search panel ---- */
+
+static void focus_files(int on);
+static void choose(unsigned id, const char *s);
+static int everywhere(int k);
+
+static void redraw_side(void) { memset(fstale, 1, BOTTOM); }
+
+/* to a match in the file on screen */
+static void place(unsigned l, unsigned col)
+{
+    unsigned n = strlen(seek);
+    unmark();
+    if (col + n > LMAX) n = 0;
+    jump(l, col + n);
+    if (!n) return;
+    ay = cy; ax = col;
+    marked = M_FOUND;
+    ui_lines(cy, cy);
+}
+
+/* the match chosen in the list, if it is in this file */
+static void show_hit(void)
+{
+    unsigned i = hsel - htop;
+    if (infiles && side == SEARCH && item == I_HITS && i < ROWS && hits[i].id == loaded && hits[i].line != NOROW && !blank && !waiting)
+        place(hits[i].line, hits[i].col);
+}
+
+static void to_item(int i)
+{
+    static const char *const hint[] = { "Enter searches, Esc goes back to the text", "Space switches it", "Space switches it",
+                                        "Tab or Down to go on", "Enter replaces them all", "Enter goes there" };
+    item = i;
+    fresh = 1;
+    say(i == I_HITS && replacing ? "Enter goes there, R replaces it" : hint[i]);
+    redraw_side();
+}
+
+static void hits_go(int to)
+{
+    int n = HROWS;
+    if (to >= (int)htotal) to = htotal - 1;
+    if (to < 0) to = 0;
+    hsel = to;
+    redraw_side();
+    if (hsel >= htop && hsel < htop + n) { show_hit(); return; }
+    to = hsel - n / 2;
+    if (to > (int)htotal - n) to = htotal - n;
+    htop = to < 0 ? 0 : to;
+    memset(hits, 0, sizeof(hits));
+    hask = hshow = 1;
+}
+
+/* go: on to the first match, not only list them */
+static void search(int go)
+{
+    unsigned char a[5 + FIELD];
+    int n = strlen(seek);
+    unsigned y = cy, x = cx;
+    if (!n) { say("Type what to find first"); return; }
+    if (marked == M_FOUND) { y = ay; x = ax; }  /* stay on this one if it still fits */
+    a[0] = all_files; two(a + 1, y); a[3] = x; a[4] = HROWS;
+    memcpy(a + 5, seek, n);
+    if (!ask_edit('F', a, 5 + n)) return;
+    searched = hjump = 0;
+    if (go) hjump = 1;
+}
+
+static void replace(int all)
+{
+    unsigned char a[3 + FIELD];
+    int n = strlen(with);
+    a[0] = all; two(a + 1, hsel);
+    memcpy(a + 3, with, n);
+    if (ask_edit('W', a, 3 + n) && !all) hjump = 1;
+}
+
+/* rows from the PC: how many, first, matches, the one to go to (2 each), then id(2) line(2) col n text(n) */
+static void hit_rows(unsigned char *p, unsigned len)
+{
+    unsigned char *end = p + len;
+    unsigned i, n, pick;
+    if (len < 8) return;
+    htotal = p[0] | p[1] << 8;
+    hcount = p[4] | p[5] << 8;
+    pick = p[6] | p[7] << 8;
+    n = p[2] | p[3] << 8;
+    searched = 1;
+    redraw_side();
+    if (pick != NOROW) { htop = n; hsel = pick; }
+    else if (n != htop) return;                 /* scrolled since; more is coming */
+    if (pick == NOROW && hjump) hjump = 0;
+    p += 8;
+    memset(hits, 0, sizeof(hits));
+    for (i = 0; i < ROWS && p + 6 <= end; i++) {
+        n = p[5];
+        if (n > sizeof(hits[0].text) - 1 || p + 6 + n > end) break;
+        hits[i].id = p[0] | p[1] << 8;
+        hits[i].line = p[2] | p[3] << 8;
+        hits[i].col = p[4];
+        memcpy(hits[i].text, p + 6, n);
+        p += 6 + n;
+    }
+    if (item == I_HITS && !htotal) to_item(I_FIND);
+    if (hsel >= htotal || hsel < htop || hsel >= htop + HROWS) hits_go(hsel);
+    if (hjump) { if (side == SEARCH && infiles) to_item(I_HITS); hshow = 1; }
+    hjump = 0;
+}
+
+static void open_search(void)
+{
+    Line *w = core_line(cy);
+    if (side == SEARCH && infiles) {            /* from it: back to what was here */
+        side = FILES;
+        panel = blank ? PANEL : under;
+        focus_files(blank);
+        say("");
+    } else {
+        if (marked && marked != M_ALL && ay == cy && w && !blank) {     /* look for what is selected */
+            unsigned l1, c1, l2, c2;
+            span(&l1, &c1, &l2, &c2);
+            if (c2 > w->n) c2 = w->n;
+            if (c2 > c1 && c2 - c1 <= FIELD) {
+                if (strlen(seek) != c2 - c1 || memcmp(seek, w->p + c1, c2 - c1)) searched = 0;
+                memcpy(seek, w->p + c1, c2 - c1);
+                seek[c2 - c1] = 0;
+                ax = c1; cx = c2;
+                marked = M_FOUND;
+            }
+        }
+        if (marked != M_FOUND) unmark();
+        if (side == FILES) under = panel;
+        side = SEARCH;
+        panel = PANEL;
+        if (blank) all_files = 1;
+        focus_files(1);
+        to_item(I_FIND);
+    }
+    moved(cy);
+    redraw_all();
+}
+
+static void step(int d)
+{
+    if (item == I_HITS) {
+        if (d < 0 && !hsel) to_item(replacing ? I_ALL : I_REPLACE); else hits_go(hsel + d);
+    } else if (item + d >= I_FIND && (item + d < I_WITH || (replacing && item + d < I_HITS))) to_item(item + d);
+    else if (d > 0 && htotal && searched) { to_item(I_HITS); show_hit(); }
+}
+
+/* a key while in the panel; returns it if it means the same everywhere, else 0 */
+static int search_key(int k)
+{
+    unsigned i = hsel - htop;
+    int was = sure;
+    sure = 0;
+    switch (k) {
+    case ESC: focus_files(0); say(""); return 0;
+    case K_UP: step(-1); return 0;
+    case K_DOWN: step(1); return 0;
+    case '\t': if (item == I_HITS) to_item(I_FIND); else step(1); return 0;
+    case K_PGUP: if (item == I_HITS) hits_go((int)hsel - (HROWS - 1)); return 0;
+    case K_PGDN: if (item == I_HITS) hits_go(hsel + HROWS - 1); return 0;
+    case K_HOME: if (item == I_HITS) hits_go(0); return 0;
+    case K_END: if (item == I_HITS) hits_go(htotal - 1); return 0;
+    }
+    if (item == I_FIND || item == I_WITH) {
+        if (typed(item == I_FIND ? seek : with, FIELD, k)) {
+            if (item == I_FIND) searched = 0;
+            redraw_side();
+            return 0;
+        }
+        if (k == '\r' || k == '\n') {
+            if (item == I_FIND) search(1);
+            else if (searched && htotal) { to_item(I_HITS); show_hit(); }
+            else search(1);
+        }
+    } else if (item == I_SCOPE || item == I_REPLACE) {
+        if (k != '\r' && k != '\n' && k != ' ' && k != K_LEFT && k != K_RIGHT) return everywhere(k) ? k : 0;
+        if (item == I_REPLACE) { replacing = !replacing; hits_go(hsel); }
+        else if (blank && all_files) say("No file is open to search in");
+        else { all_files = !all_files; if (*seek) search(0); }
+        redraw_side();
+        return 0;
+    } else if (item == I_ALL) {
+        if (k == '\r' || k == '\n') {
+            char s[60];
+            if (!searched) { search(0); if (waiting) say("Look at the matches, then Enter again"); }
+            else if (!htotal) say("There is nothing to replace");
+            else if (all_files && !was) {
+                sprintf(s, "Replace %u in all files? Enter again does it", hcount);
+                say(s);
+                sure = 1;
+            } else replace(1);
+        }
+    } else if ((k == 'r' || k == 'R') && replacing) {
+        if (searched) replace(0); else say("Search again first");
+        return 0;
+    } else if ((k == '\r' || k == '\n') && i < ROWS && hits[i].id) {
+        if (hits[i].id == loaded && !blank) {
+            show_hit();
+            focus_files(0);
+            say("");
+            return 0;
+        }
+        landline = hits[i].line; landcol = hits[i].col;
+        choose(hits[i].id, "");
+        landing = waiting == W_FILE && landline != NOROW;
+    }
+    return everywhere(k) ? k : 0;
+}
+
+/* the keys of the Edit menu; 0 if it is not one */
+static int edit_key(int k)
+{
+    switch (k) {
+    case CTRL('Z'): case CTRL('Y'): case CTRL('X'): case CTRL('C'): case CTRL('V'): case CTRL('A'):
+    case CTRL('F'): case CTRL('G'): case CTRL('/'): case ALT('S'): break;
+    default: return 0;
+    }
+    if (k == CTRL('F')) { open_search(); return 1; }
+    if (blank) { say("This tab is empty. Alt-B, then choose a file"); return 1; }
+    if (infiles && side == SEARCH && (k == CTRL('X') || k == CTRL('C') || k == CTRL('V'))) {
+        say("That works in the text. Esc goes there");
+        return 1;
+    }
+    if (infiles || interm) focus_files(0);
+    switch (k) {
+    case CTRL('Z'): undo(0); break;
+    case CTRL('Y'): undo(1); break;
+    case CTRL('X'): clip(1); break;
+    case CTRL('C'): clip(0); break;
+    case CTRL('V'): paste(); break;
+    case CTRL('/'): comment(); break;
+    case CTRL('G'):
+        unmark();
+        prompt = 1;
+        where[0] = 0;
+        fresh = 0;
+        stale[ROWS - 1] = 1;
+        break;
+    case CTRL('A'):
+        marked = M_ALL;
+        redraw_text();
+        break;
+    case ALT('S'):
+        if (marked == M_MOVING) { unmark(); say(""); break; }
+        if (marked != M_FOUND) { unmark(); ay = cy; ax = cx; }
+        marked = M_MOVING;
+        say("Selecting: move to extend it, Esc stops");
+    }
+    return 1;
 }
 
 /* ---- file list ---- */
@@ -608,11 +1091,12 @@ static void focus_files(int on)
 /* type: E to open it fresh, B for a tab that has it */
 static int ask_file(int type, unsigned id)
 {
+    unmark();
     if (!online || !core_ask(type, id)) {
         say(online ? "Cannot do that right now" : "The connection is gone");
         return 0;
     }
-    waiting = 1;
+    waiting = W_FILE;
     say("Opening...");
     return 1;
 }
@@ -645,6 +1129,9 @@ static void go_blank(void)
     cy = cx = want = top = left = 0;
     name[0] = 0;
     blank = 1;
+    side = FILES;
+    marked = M_NONE;
+    settle = 0;
     asking = 0;
     panel = PANEL;
     focus_files(1);
@@ -654,6 +1141,7 @@ static void go_blank(void)
 /* the file asked for did not come: back to what is still on screen */
 static void tab_failed(void)
 {
+    landing = 0;
     if (reloading) { reloading = 0; return; }
     if (prev == cur) memset(&tab[cur], 0, sizeof(tab[0]));      /* it was for an empty tab */
     else {
@@ -724,6 +1212,14 @@ static void choose(unsigned id, const char *s)
     redraw_tabs();
 }
 
+/* a key to act on before those typed since */
+static void hold_first(int k)
+{
+    if (nheld == (int)(sizeof(held) / sizeof(held[0]))) nheld--;
+    memmove(held + 1, held, nheld++ * sizeof(held[0]));
+    held[0] = k;
+}
+
 /* does the key mean the same in the list and in an empty tab? */
 static int everywhere(int k)
 {
@@ -757,6 +1253,7 @@ static int file_key(int k)
 /* to the list, showing it if needed; from the list, hide it */
 static void toggle_files(void)
 {
+    if (side == SEARCH) { side = FILES; infiles = 0; }
     panel = infiles ? 0 : PANEL;
     focus_files(!infiles);
     moved(cy);
@@ -772,6 +1269,7 @@ static void size_term(int h)
     infiles = blank && !h;
     moved(cy);
     file_go(fsel);
+    hits_go(hsel);
     redraw_all();
 }
 
@@ -825,7 +1323,7 @@ static void ask_key(int k)
     if (k == ESC) say("Not saved until you choose. Ctrl-S asks again");
     else if ((k != '\r' && k != '\n') || choice < 0) return;
     else if (!online || !core_ask('A', choice)) say(online ? "Cannot do that right now" : "The connection is gone");
-    else if (!choice) { leave_tab(); waiting = reloading = 1; say("Opening..."); }
+    else if (!choice) { unmark(); leave_tab(); waiting = W_FILE; reloading = 1; say("Opening..."); }
     asking = 0;
     redraw_all();
 }
@@ -932,21 +1430,43 @@ static int menu_key(int k)
     return 0;
 }
 
+static int text_key(int k);
+
 static int do_key(int k)
 {
-    char c;
     int i;
-    Line *w = core_line(cy);
 
     if (help) { help = 0; redraw_all(); return 0; }
     if (setting >= 0) { settings_key(k); return 0; }
     if (ask_shown()) { ask_key(k); return 0; }
+    if (prompt && !(k = prompt_key(k))) return 0;
     for (i = 0; i < MENUS; i++)
         if (k == ALT(menus[i].title[1])) { show_menu(i); return 0; }
     if (menu >= 0) { if (!(k = menu_key(k))) return 0; }
     else if (interm && k < ALT('A')) { term_key(k); return 0; }     /* all but Alt is for the program */
-    if (infiles && !(k = file_key(k))) return 0;
+    if (edit_key(k)) return 0;
+    if (infiles && !(k = side == SEARCH ? search_key(k) : file_key(k))) return 0;
     if (blank && !everywhere(k)) { say("This tab is empty. Alt-B, then choose a file"); return 0; }
+    return text_key(k);
+}
+
+static int text_key(int k)
+{
+    char c;
+    unsigned oldy = cy;
+    Line *w = core_line(cy);
+
+    if (marked) {
+        if (k == 8 || k == 127) { clip(2); return 0; }
+        if (k == '\r' || k == '\n' || k == '\t' || (k >= 32 && k < 256)) {
+            if (marked != M_ALL && ay == cy && ax == cx) unmark();
+            else {                      /* it goes, then comes the key */
+                if (clip(2)) hold_first(k);
+                return 0;
+            }
+        }
+        if (k == ESC || (marked != M_MOVING && k >= K_UP && k < K_F1)) { unmark(); say(""); }
+    }
     switch (k) {
     case CTRL('Q'): return 1;
     case CTRL('S'): if (online && !blank && core_send('S')) say("Saving..."); break;
@@ -990,6 +1510,7 @@ static int do_key(int k)
     default:
         if (k >= 32 && k < 256) { c = k; edited(insert(&c, 1), cy); }
     }
+    if (marked) ui_lines(oldy < cy ? oldy : cy, oldy < cy ? cy : oldy);
     return 0;
 }
 
@@ -1060,6 +1581,8 @@ static void message(int type, uint16_t seq, unsigned char *p, unsigned len)
         cx = t->cx; want = t->want; top = t->top; left = t->left;
         if (cy < top || cy >= top + TEXTROWS) top = cy > TEXTROWS / 2 ? cy - TEXTROWS / 2 : 0;
         waiting = blank = reloading = asking = 0;
+        marked = M_NONE;
+        settle = 1;
         prev = -1;
         t->dirty = p[2]; tabs = p[3];
         t->id = loaded = p[4] | p[5] << 8;
@@ -1070,6 +1593,8 @@ static void message(int type, uint16_t seq, unsigned char *p, unsigned len)
         strncpy(t->name, strrchr(name, '/') ? strrchr(name, '/') + 1 : name, sizeof(t->name) - 1);
         focus_files(0);
         find_file();
+        if (landing) place(landline, landcol);
+        landing = 0;
         if (!opened) say("F1 for help");
         else if (!strcmp(status, "Opening...")) say("");
         if (!opened) { fask = 1; core_ask('P', SET_AUTOSAVE | autosave << 8); }
@@ -1102,6 +1627,19 @@ static void message(int type, uint16_t seq, unsigned char *p, unsigned len)
         strncpy(lang, n < len ? (char *)p + n : "", sizeof(lang) - 1);
         stale[ROWS - 1] = 1;
         break;
+    case 'e':                           /* first gone new line(2 each) column unsaved */
+        core_msg(type, seq, p, len);
+        if (len < 10 || blank || waiting == W_FILE) break;
+        waiting = 0;
+        unmark();
+        core_replace(p[0] | p[1] << 8, p[2] | p[3] << 8, p[4] | p[5] << 8);
+        jump(p[6] | p[7] << 8, p[8]);
+        if (t->dirty != p[9]) { t->dirty = p[9]; redraw_tabs(); }
+        break;
+    case 'f':
+        core_msg(type, seq, p, len);
+        hit_rows(p, len);
+        break;
     case 'q':
         core_msg(type, seq, p, len);
         if (blank || waiting || (unsigned)(p[0] | p[1] << 8) != loaded) break;      /* it asks again when we are back */
@@ -1129,16 +1667,20 @@ static void message(int type, uint16_t seq, unsigned char *p, unsigned len)
         core_msg(type, seq, p, len);
     }
     if (waiting && (!oqlen || !online)) {       /* answered without a file: it could not be opened */
+        n = waiting;
         waiting = 0;
-        tab_failed();
+        if (n == W_FILE) tab_failed();
     }
+    if (hshow && !waiting && !hask) { hshow = 0; show_hit(); }
 }
 
 static void lost(void)
 {
     close(sock);
     sock = -1; online = 0;
-    if (waiting) { waiting = 0; tab_failed(); }
+    if (waiting == W_FILE) tab_failed();
+    waiting = 0;
+    prompt = 0;
     if (termh) size_term(0);
     say("Lost the PC. Your last few edits may not have arrived");
 }
@@ -1259,6 +1801,7 @@ int main(int argc, char **argv)
         draw();
         if (tack && online && core_send('U')) tack = 0;
         if (fask && opened && online && !waiting && core_ask('L', ftop)) fask = 0;
+        if (hask && opened && online && !waiting && core_ask('M', htop)) hask = 0;
         if (sock >= 0 && online && opened && (n = core_batch()))
             if (write(sock, oq, n) != n) lost();
         FD_ZERO(&fds);
@@ -1271,6 +1814,7 @@ int main(int argc, char **argv)
             if (opened) {
                 Line *w = core_line(cy);
                 if (w && cx > w->n) cx = w->n;  /* the file changed since we were here */
+                if (w && settle) { settle = 0; jumping = 1; moved(cy); jumping = 0; want = vcol(w, cx); }
                 if (!waiting && !blank) core_focus(cy);
             } else if (!online) break;            /* turned away */
         }

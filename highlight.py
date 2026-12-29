@@ -38,6 +38,8 @@ LANGS = {
 EXT = {"c": "c", "h": "c", "cpp": "c", "cc": "c", "hpp": "c", "js": "c", "java": "c", "go": "c", "s": "c",
        "py": "python", "sh": "shell", "mk": "shell", "cfg": "shell", "pkg": "shell", "config": "shell"}
 
+LINE_COMMENT = {"c": b"//", "python": b"#", "shell": b"#"}
+
 
 def language(name, first=""):
     base = name.rsplit("/", 1)[-1]

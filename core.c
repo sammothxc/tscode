@@ -105,6 +105,13 @@ int core_ask(int type, unsigned arg)
     return f != 0;
 }
 
+int core_put(int type, const unsigned char *a, unsigned n)
+{
+    unsigned char *f = put(type, n);
+    if (f) memcpy(f, a, n);
+    return f != 0;
+}
+
 int core_unsent(void)
 {
     unsigned i;
@@ -187,6 +194,32 @@ void core_focus(unsigned l)
         put16(f, from); f[2] = n;
         while (n--) win[from++ - wbase].flags = F_ASKED;
     }
+}
+
+/* lines first to first + gone became new others, not known here yet. Only while nothing
+ * is queued that has a line number */
+void core_replace(unsigned first, unsigned gone, unsigned new)
+{
+    unsigned i, from, n;
+    total = total - gone + new;
+    if (first < wbase) {                        /* the window's own lines move: start afresh */
+        for (i = 0; i < WMAX; i++) drop(&win[i]);
+        if (wbase >= total) wbase = 0;
+    } else if ((i = first - wbase) < WMAX) {
+        if (gone > WMAX - i) gone = WMAX - i;
+        if (new > WMAX - i) new = WMAX - i;
+        for (n = 0; n < gone; n++) drop(&win[i + n]);
+        from = i + gone;
+        n = WMAX - (gone > new ? from : i + new);       /* so many below it stay in the window */
+        if (gone < new) {
+            unsigned k;
+            for (k = from + n; k < WMAX; k++) drop(&win[k]);
+        }
+        memmove(&win[i + new], &win[from], n * sizeof(Line));
+        memset(&win[i], 0, new * sizeof(Line));
+        memset(&win[i + new + n], 0, (WMAX - i - new - n) * sizeof(Line));
+    }
+    ui_lines(first, GONE);
 }
 
 /* ---- editing: 0 if it cannot be done now ---- */
