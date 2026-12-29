@@ -19,7 +19,12 @@ This is an early version. Be aware that things may crash or not work as expected
 
 ## Installing
 
-Download or copy `tscode-server` to the project folder on the PC, with `git.py`, `highlight.py` and `terminal.py` beside it.
+On the PC, download `tscode-server` from the [releases](https://github.com/sammothxc/tscode/releases):
+
+- `tscode-server-linux-x86_64` or `tscode-server-linux-arm64`: needs nothing else. For 64-bit Linux with glibc 2.31 or later (Debian 11, Ubuntu 20.04)
+- `tscode-server.pyz`: the same, much smaller, but needs Python 3
+
+Rename it to `tscode-server` if you like, and make it executable with `chmod +x`. Or run `tscode-server` from a copy of this repository. The git panel needs git 2.33 or later.
 
 On the ELKS machine, with networking started:
 
@@ -28,7 +33,7 @@ On the ELKS machine, with networking started:
 
 ## Use
 
-On the PC (Python 3, nothing to install), in the project folder:
+On the PC, in the project folder:
 
     /path/to/tscode-server
 
@@ -90,6 +95,8 @@ The code keeps other people on your network out but nothing is encrypted, the co
 
     make            # needs ia16-elf-gcc with the ELKS libc
     make test       # server rules, then random editing sessions
+    make dist/tscode-server.pyz     # the server as one file, for Python
+    make dist/tscode-server         # the same as a program; needs pyinstaller
     ./run-demo.sh   # try it in QEMU; needs TOPDIR, see the script
 
 [PROTOCOL.md](PROTOCOL.md) explains how the two halves stay in sync.
